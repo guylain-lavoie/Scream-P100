@@ -66,6 +66,9 @@ public:
     // keep win[0 .. a] of the last verify (its first a drafts accepted): tokens() grows by a + 1, the recurrent states as
     // after win[a], the K/V rows past it dropped
     virtual void commit(int a) = 0;
+    // after commit(): a sampled request's pick differs from the greedy token of the kept row, so any draft state built from
+    // that row's greedy continuation (the fold's draft, the pending MTP pair) is stale
+    virtual void drop_draft() {}
     // row r of the last verify, or after prefill() the prompt's last position (r = 0): vocab() logits on the host. Only
     // a request that samples, has a logit_bias or penalties asks for them; a greedy one takes next[] / prefill()'s token
     virtual const float* logits(int r) = 0;
@@ -123,7 +126,8 @@ public:
     virtual void batch_end(int s) { (void) s; }
     // ---- other slots' windows between the chunks of a prompt read (12 Dec 2026, after LianHe-BI/dual-mi50-strata-x99's 8K pieces):
     // batch_interleave_ok() true inside batch_read's chunked read, where batch_sync() lets the read's chunk in flight end and the
-    // decoding slots that batch_live() (their conversation in an extra slot, not parked for the read) may take windows; the read's
+    // decoding slots that batch_live() (their conversation in an engine slot, not parked for the read: slot 0 during read_in_slot, an
+    // extra slot during a chunked read in slot 0) may take windows; the read's
     // own state stays as it was, each slot's tokens are the ones it gets without the read
     virtual bool batch_interleave_ok() const { return false; }
     virtual bool batch_live(int s) const {
@@ -163,7 +167,7 @@ public:
 
 // Strata's engine arguments (the config's "args", after --serve)
 struct ServeArgs {
-    std::string model, mtp, draft_vocab;
+    std::string model, mtp, draft_vocab, pack;
     int max_ctx = 262144;
     int spec = 0;      // --spec: MTP drafts a window (0: none)
     int lookup = 0;    // --lookup: prompt-lookup drafts a window (0: none)

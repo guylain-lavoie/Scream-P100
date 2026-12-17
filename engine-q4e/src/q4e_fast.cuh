@@ -22,6 +22,11 @@ constexpr int Q6X_SB = 208;
 template <> struct KSB<T_Q6_KX> { static constexpr int B = Q6X_SB; };
 template <> struct KSB<T_IQ3_S> { static constexpr int B = IQ3S_SB; };
 template <> struct KSB<T_IQ4_XS> { static constexpr int B = IQ4XS_SB; };
+template <> struct KSB<T_IQ3_XXS> { static constexpr int B = IQ3XXS_SB; };
+template <> struct KSB<T_IQ2_XXS> { static constexpr int B = IQ2XXS_SB; };
+template <> struct KSB<T_IQ2_XS> { static constexpr int B = IQ2XS_SB; };
+template <> struct KSB<T_IQ2_S> { static constexpr int B = IQ2S_SB; };
+template <> struct KSB<T_IQ1_M> { static constexpr int B = IQ1M_SB; };
 
 // Q6_KX's d: gate|up (b: the superblock's bytes, sb: its index in the row), down (e: the expert's first byte, r: the row)
 __device__ __forceinline__ const uint8_t* q6x_dgu(const uint8_t* b, int sb) { return b + (N / 256) * Q6X_SB - (Q6X_SB - 2) * sb; }
@@ -53,7 +58,7 @@ __device__ __forceinline__ void stage_padded(const float* __restrict__ x, float*
 // quarter q of a K-quant superblock b; xc: the superblock's 4 padded chunks (xc + 65 c)
 template <int TY>
 __device__ __forceinline__ float dotq2(const uint8_t* __restrict__ b, int q, const float* xc, const uint8_t* dq = nullptr) {
-    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // quarter q's 64 values in order: its padded chunk xc + 65 q
+    if constexpr (iq_type(TY)) {   // quarter q's 64 values in order: its padded chunk xc + 65 q
         return iq_dot64<TY>(b, q, xc + 65 * q);
     } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const uint4 hd = __ldg((const uint4*) b);
@@ -520,8 +525,11 @@ __global__ void k_attn_prep(float* __restrict__ qkv, const float* __restrict__ q
         r = i < 32 ? t[i] * cs - t[i + 32] * sn : t[i - 32] * sn + t[i] * cs;
     }
     if (isk) {
-        K[(size_t) pos * 256 + i] = __float2half_rn(r);
-        V[(size_t) pos * 256 + i] = __float2half_rn(qkv[8 * 512 + 256 + i]);
+        if (c_kv8) kv_q8_store(kv_row(K, (size_t) pos), kv_row(V, (size_t) pos), nullptr, nullptr, i, r, qkv[8 * 512 + 256 + i]);
+        else {
+            K[(size_t) pos * 256 + i] = __float2half_rn(r);
+            V[(size_t) pos * 256 + i] = __float2half_rn(qkv[8 * 512 + 256 + i]);
+        }
     } else {
         h[i] = r;
     }
@@ -538,10 +546,10 @@ __global__ void k_attn_dec2(const float* __restrict__ qkv, const __half* __restr
     __syncthreads();
     float mx = -INFINITY;
     for (int p = t; p < n; p += blockDim.x) {
-        const __half* kp = K + (size_t) p * 256;
+        const uint8_t* kp = kv_row(K, (size_t) p);
         float a = 0.f;
         for (int i = 0; i < 64; ++i) {
-            const float4 kk = ldh4(kp + 4 * i);
+            const float4 kk = kv_ld4(kp, i);
             a += qs[4 * i] * kk.x + qs[4 * i + 1] * kk.y + qs[4 * i + 2] * kk.z + qs[4 * i + 3] * kk.w;
         }
         a *= scale;
@@ -563,7 +571,7 @@ __global__ void k_attn_dec2(const float* __restrict__ qkv, const __half* __restr
     sum = block_sum(sum);
     __syncthreads();
     float acc = 0.f;
-    for (int p = 0; p < n; ++p) acc += s[p] * __half2float(V[(size_t) p * 256 + t]);
+    for (int p = 0; p < n; ++p) acc += s[p] * kv_ld1(kv_row(V, (size_t) p), t);
     out[h * 256 + t] = acc / sum * sigm(qh[256 + t]);
 }
 

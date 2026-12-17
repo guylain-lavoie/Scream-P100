@@ -45,6 +45,14 @@ All of them keep the bits: the same kernels' values, lists and sums in another o
   q heads padded against bank conflicts). The window size is the graph's, so a thread keeps exactly T dots. Every dot, score and
   group maximum is made as before: the same bits. `bench/mb_score.cu` times both kernels at 36k, 137k and 529k for T 1, 2, 4,
   8 on one card and checks every word they write.
+  - 16 Dec (finding 3, long-context decode): the tile now runs on 128 threads, each thread two keys of a 64-key tile (`jlf[]`),
+    sharing one q load across both keys; the keys and q rows are swizzled in shared memory (XOR by row / head) and prefetched
+    as 8 × `uint4` a thread. Static shared is 16384 + 2048·T bytes (24576 B at T 4: 4 blocks an SM; 32768 B at T 8: 3).
+    `gmx` still overlays `ks` after the tile's barrier when group maxima are asked for. One microbench (126k, T 4): 57.0–57.3 µs
+    old vs 40.15–40.39 µs new (1.42×), all words equal; engine direct bench at 126k T 4 saw only −0.11 ms a window (20.67 →
+    20.56 ms), as the score runs on the side stream beside `k_gq8` (clock-normalized kernel 63 → 55 µs). Window tokens at
+    3k/2k prompts are identical; a 126k prompt run on both binaries gave the same summary (8 generated in 54 ms, 2 windows,
+    drafts 5/5). Production binary rebuilt 16 Dec.
 - `Q4E_ON=selfast` (7 Dec): `k_sel_fin` marks the taken blocks in a bitmap of the visible blocks and writes the lists in the
   bitmap's order with one scan, instead of gathering them and putting them in order with `sort_block` (45 steps of the whole block,
   each ending in a barrier; the selection runs one block a token, on one SM, while the rest of the card waits for it). The same
@@ -52,6 +60,11 @@ All of them keep the bits: the same kernels' values, lists and sums in another o
   `k_sel_*` too, instead of the one-block `k_idx_sel` / `k_idx_selr`) and `Q4E_SEL_BOUND=0` (`k_sel_hist` + `k_sel_cand` over 64
   blocks a token instead of the one-block `k_sel_bound`). `bench/mb_sel.cu` times every path at 36k, 137k and 529k for T 1, 2, 4,
   on random scores and on scores with many ties, and checks each against `k_idx_sel`'s lists.
+- `Q4E_OFF=selfu` (16 Dec, finding 6): the deep selection keeps the old pair `k_sel_bound` + `k_sel_fin<true>`; by default
+  `k_sel_fused<true>` does both in one launch (group-key float-value histogram + warp-0 bin scan + exact warp select + candidate
+  gather/histogram + bitmap lists, fallback `sel_pass` on overflow), the same lists. Code-size compaction for cold instruction
+  fetch (2586 vs 3516 SASS instr): flush harness cold 30.5k cycles vs old pair ~37k, hot 22.3k; engine nsys k_sel_fused
+  17.37 us/call vs 24.54 us old pair (-29.2%, ~0.072 ms/window, 0.37%); greedy 68k tokens identical.
 - `Q4E_ON=msel,mscore` (7 Dec): the same two for several conversations' windows (`--batch`, slots). `msel`: each row selects with
   `k_idx_selq` (the `Q4E_SELR=2` kernel, the row's position from the layout) instead of `k_idx_sel`; a slot 0 row past `SELR_MAX`
   (131k positions) keeps `k_idx_sel` in a second launch. `mscore`: the scores with `k_idx_score_p<T, true>` (entry `blockIdx.y`
@@ -71,7 +84,31 @@ All of them keep the bits: the same kernels' values, lists and sums in another o
   - `Q4E_ON=gq8w`: `k_gq8` in blocks of 16 warps for windows of 3 or more (x in shared memory left one block of 8 warps an SM at
     T 4; a row is still one warp's). Short windows T 3 / 4 / 5 -0.17 / -0.25 / -0.40 ms; with `rbf`, fresh writing with MTP 3
     (16 prompts x 128, the CLI) 160.2 / 160.3 -> 163.0 / 162.9 tok/s.
-  - `Q4E_TREESTAT=1` (a measurement): each MTP draft's runner-up. Fresh, MTP 3: drafts right 81-86 % by depth, the runner-up right
+  - `Q4E_ON=bk2` (output head, 16 Dec, finding 4): the Q6_K output / drafter head's matvec (`k_bk_q6r_512<G, TT>`) for 3- or
+  4-row windows. The old kernel read X through 65-float half rows (shared bank conflicts, scalar loads) and staged each KC 512
+  chunk again for every group (32 barriers a block); the new one uses a 512-thread block (2 blocks an SM, 32 warps; 37,888 B
+  shared at T 4), stages all K 2048 of X once (one barrier) in a padded layout (32-float half rows at 36, superblock 296, chunk
+  592, token 2368) read as conflict-free 16-byte aligned float4, and takes the scales from shifts/selects of `sv` instead of
+  `scb[]` local-stack spills (STACK 32 -> 0). The same g / c0 / wi order and per-lane sums: the same bits (microbench bad=0 at
+  T 3 and T 4; serve greedy tokens old == new). Standalone on one card at T 4: old `k_bk_q6r<4, 4>` 1.33 ms (prod launch
+  1.39-1.42 ms) -> 0.783 ms (1.69x); T 3 1.10 -> 0.757 ms. Not DRAM bound: flat read of the 222.5 MB is 0.609 ms (365 GB/s),
+  loads + staging only 0.768 ms; the new kernel is within 2 % of that loads floor, the remaining ~0.17 ms over flat is the W
+  access pattern (16-byte loads touching half of each 32-byte sector). Engine direct bench at position 126k against the
+  pre-finding-3 binary (`q4e_f3_old`, old head): T 4 20.73 -> 19.83 ms a window (-0.90 ms, including finding 3's ~-0.11 ms),
+  T 3 18.00 -> 17.49 ms (-0.51 ms). Production binary and 8081 reloaded 16 Dec. Fallback: `Q4E_OFF=bk2` uses `k_bk`, and
+  `K != 2048` / `TT > 4` keep the old `k_bk_q6r` / `k_bk` paths.
+  - `Q4E_ON=gq8r` (dense Q8 products, 16 Dec, finding 5): `k_gq8r<2, 2048, T, 12, 2>` for 3- and 4-row windows (else `k_gq8`).
+    The old kernel preloaded all 4 chunks of weights/scales a warp, staged X with padding (36,864 B at T 4, 1 block an SM);
+    the new one loops over 512-column chunks (weights/scales loaded and converted for that chunk), takes 2 rows a warp in
+    12-warp blocks with X in a packed swizzled shared layout (32,768 B at T 4, 2 blocks an SM, grid 56 main / 22 side) and
+    spreads the row groups evenly over the SMs; the same bits (`diff=0` T 3 / T 4 all shapes; greedy serve tokens old == new).
+    Chunk loop `#pragma unroll 1`: code is 1056 SASS instr at T 4 vs 1752 unrolled (and 1080 old), because the dense product
+    runs after other kernels with cold code fetch; flush test: old hot 25.5 -> cold 33.3 us, unrolled new 20.8 -> 32.8, final
+    new 20.3 -> 26.1 us at M 2048. Standalone T 4 M 512 / 2048 / 4608 / 6176: old 11.3 / 25.5 / 48.3 / 59.9 -> new 8.0 /
+    20.3 / 37.7 / 46.7 us (T 3 M 2048 19.9 -> 18.1). Engine direct bench at position 126k: T 4 19.77 -> 19.47 ms a window
+    (-0.30 ms, -1.5 %), T 3 17.30 -> 17.22 ms (-0.08 ms); at 10k: T 4 -0.15 ms, T 3 -0.12 ms. Production binary rebuilt
+    16 Dec; `Q4E_OFF=gq8r` restores `k_gq8`.
+- `Q4E_TREESTAT=1` (a measurement): each MTP draft's runner-up. Fresh, MTP 3: drafts right 81-86 % by depth, the runner-up right
     in 5-8 % of the positions; one more window row costs ~2.2-2.7 ms of a ~14 ms round of 2.3 tokens, so tree drafts do not pay here.
   - Timing only: `Q4E_SKIP=iscore`, `isel`, `a3`, `deep`, `fill` (the deep path's and the fill's launches cost 0.07 and 0.04 to
     0.08 ms a window at 36k, where they have no work); `Q4E_SCDUMP=file` dumps every row's block scores (a selection from the last

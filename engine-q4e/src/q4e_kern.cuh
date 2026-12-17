@@ -7,11 +7,16 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace q4e {
 
 // ------------------------------------------------------------------ weight types (GGUF numbering)
-enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ4_XS = 23, T_BF16 = 30 };
+enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ3_XXS = 18,
+             T_IQ4_NL = 20, T_IQ3_S = 21, T_IQ2_S = 22, T_IQ4_XS = 23, T_IQ1_M = 29, T_BF16 = 30 };
+__host__ __device__ constexpr bool iq_type(int t) {
+    return t == T_IQ3_S || t == T_IQ4_XS || t == T_IQ3_XXS || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ1_M;
+}
 // T_Q6_KX (12 Dec): q4e's own layout of the experts' Q6_K without the pad (q4e_fast.cuh), the same values and sums as T_Q6_K
 enum : int { T_Q6_KX = 114 };
 __host__ __device__ constexpr bool q6t(int t) { return t == T_Q6_K || t == T_Q6_KX; }
@@ -61,8 +66,8 @@ __device__ __forceinline__ float dot32(const uint8_t* row, int g, const float* x
         const int8_t* q = (const int8_t*) (b + 2);
         for (int l = 0; l < 32; ++l) s += (float) q[l] * xg[l];
         s *= h2f(b);
-    } else if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
-        s = iq_blk32<TY>(row + (TY == T_IQ3_S ? IQ3S_SB : IQ4XS_SB) * (g >> 3), g & 7, xg);
+    } else if constexpr (iq_type(TY)) {
+        s = iq_blk32<TY>(row + iq_sb_bytes(TY) * (g >> 3), g & 7, xg);
     } else if constexpr (TY == T_IQ4_NL) {
         const uint8_t* b = row + 18 * g;
         const uint8_t* q = b + 2;
@@ -129,9 +134,11 @@ __device__ __forceinline__ float4 u8x4(uint32_t u, float off) {
                        __int_as_float(__byte_perm(u, 0x4B000000u, 0x7652)) - b, __int_as_float(__byte_perm(u, 0x4B000000u, 0x7653)) - b);
 }
 __device__ __forceinline__ float4 s8x4(uint32_t w) { return u8x4(w ^ 0x80808080u, 128.f); }
-// Q4E_CHK builds (-DQ4E_CHK): bounds checks in the K/V and QSA kernels, a message and a trap on the first wrong index
+// Q4E_CHECK stays on in every build: a cheap runtime check (a message and a trap on the first failure) for invariants a
+// mis-launched kernel or a wrong layout would silently violate. Q4E_ASSERT adds the heavier debug checks only with -DQ4E_CHK.
+#define Q4E_CHECK(c, ...) do { if (!(c)) { printf(__VA_ARGS__); __trap(); } } while (0)
 #ifdef Q4E_CHK
-#define Q4E_ASSERT(c, ...) do { if (!(c)) { printf(__VA_ARGS__); __trap(); } } while (0)
+#define Q4E_ASSERT(c, ...) Q4E_CHECK(c, __VA_ARGS__)
 #else
 #define Q4E_ASSERT(c, ...) do { } while (0)
 #endif
@@ -141,6 +148,111 @@ __device__ __forceinline__ float4 h4f(uint2 u) {
     return make_float4(a.x, a.y, b.x, b.y);
 }
 __device__ __forceinline__ float4 ldh4(const __half* p) { return h4f(__ldg((const uint2*) p)); }
+__device__ __forceinline__ uint32_t kv_h2u(__half2 h) {
+    uint32_t u;
+    memcpy(&u, &h, 4);
+    return u;
+}
+// ---- K/V rows (15 Dec): f16 (256 values, 512 bytes a row) or int8 (Q8_0 blocks of 32: 256 int8 values, then 8 f16 scales, 272
+// bytes a row; Q4E_KV_INT8=1). The buffer stays __half* (bytes: 136 __half a row int8, 256 f16). c_kv8 is the device copy of
+// Q4E_KV_INT8, set on each card before any K/V buffer is allocated or kernel launched (Engine::alloc_kv, through
+// kv_int8_set_device()); the host helpers read the env directly, so they cannot go stale against a changed environment, but a
+// device kernel still needs c_kv8 set on its card first. The helpers below take a row pointer and element index (i4: 4 * i4) or a
+// whole value.
+__constant__ int c_kv8 = 0;
+inline bool kv_int8() {
+    const char* e = std::getenv("Q4E_KV_INT8");
+    return e && std::atoi(e) != 0;
+}
+// a boolean environment setting: absent -> def, else atoi(value) != 0 (the same parsing as kv_int8)
+inline bool env_on(const char* name, bool def = true) {
+    const char* e = std::getenv(name);
+    return e ? std::atoi(e) != 0 : def;
+}
+// set c_kv8 on the current device from Q4E_KV_INT8 (call once per card before K/V allocation/launch; returns the CUDA result)
+inline cudaError_t kv_int8_set_device() {
+    const int v = kv_int8() ? 1 : 0;
+    return cudaMemcpyToSymbol(c_kv8, &v, sizeof(int));
+}
+inline size_t kv_row_hs() { return kv_int8() ? 136 : 256; }      // host: __half units a row
+inline size_t kv_row_bytes_h() { return kv_int8() ? 272 : 512; }  // host: bytes a row
+__device__ __forceinline__ size_t kv_row_bytes() { return c_kv8 ? 272 : 512; }
+__device__ __forceinline__ uint8_t* kv_row(__half* b, size_t r) { return (uint8_t*) b + r * kv_row_bytes(); }
+__device__ __forceinline__ const uint8_t* kv_row(const __half* b, size_t r) { return (const uint8_t*) b + r * kv_row_bytes(); }
+// a row's 16-byte units (f16: 32 a row; int8: 17)
+__device__ __forceinline__ int kv_row_u4() { return c_kv8 ? 17 : 32; }
+// 4 values starting at element 4 * i4 of a row: int8 packed as x (4 signed bytes) and the block's scale's float bits in y,
+// or f16 as the uint2 of 4 halves (G: __ldg, card rows only)
+template <bool G = false>
+__device__ __forceinline__ uint2 kv_ld4p(const uint8_t* row, int i4) {
+    if (c_kv8) {
+        const uint32_t* wp = (const uint32_t*) (row + 4 * i4);
+        const __half* sp = (const __half*) (row + 256 + 2 * (i4 >> 3));
+        const uint32_t w = G ? __ldg(wp) : *wp;
+        const __half s = G ? __ldg(sp) : *sp;
+        return make_uint2(w, __float_as_uint(__half2float(s)));
+    }
+    const uint2* p = (const uint2*) (row + 8 * i4);
+    return G ? __ldg(p) : *p;
+}
+__device__ __forceinline__ float4 kv_up(uint2 p) {
+    if (c_kv8) {
+        const float s = __uint_as_float(p.y);
+        const float4 f = s8x4(p.x);
+        return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
+    }
+    return h4f(p);
+}
+__device__ __forceinline__ float4 kv_ld4(const uint8_t* row, int i4) { return kv_up(kv_ld4p<false>(row, i4)); }
+__device__ __forceinline__ float kv_ld1(const uint8_t* row, int i) {
+    if (c_kv8) return (float) ((const int8_t*) row)[i] * __half2float(*(const __half*) (row + 256 + 2 * (i >> 5)));
+    return __half2float(((const __half*) row)[i]);
+}
+// the f16 scale of one 32-value block from its largest |x|: amax / 127 rounded to f16, but floored at the least positive f16
+// subnormal 2^-24 (bits 0x0001) when amax > 0, so a tiny nonzero block does not round its scale to half zero and zero the whole
+// block (the old path lost every block with amax < 127 * 2^-25 ~ 3.8e-6). bits and the return are 0 for amax == 0 (a zero block).
+__host__ __device__ __forceinline__ float kv_q8_scale(float amax, uint16_t& bits) {
+    if (!(amax > 0.f)) {
+        bits = 0;
+        return 0.f;
+    }
+    const __half h = __float2half_rn(amax * (1.f / 127.f));
+    uint16_t u;
+    memcpy(&u, &h, 2);
+    if (u == 0) u = 1;
+    __half_raw r;
+    r.x = u;
+    bits = u;
+    return __half2float(__half(r));
+}
+// one thread's value of each of two rows (K, V), quantized per warp (32 consecutive dims: one block) into dst rows and, when not
+// null, host rows too (two tiers); all 256 threads of the block, i = threadIdx.x
+// PRE: all 32 lanes of the calling warp are active and call this together (full warp; the shuffle max below); i = threadIdx.x in
+// a block of a multiple of 32 threads (>= 32) and i in [0, 256), so each warp's 32 consecutive i values are exactly one aligned
+// 32-value block of its row (i & 31 = lane; block i >> 5) and lane 0 writes the block's scale at row + 256 + 2 * (i >> 5). kr/vr
+// point to rows of kv_row_bytes() bytes (272), kh/vh (when non-null) to rows of the same layout.
+__device__ __forceinline__ void kv_q8_store(uint8_t* kr, uint8_t* vr, uint8_t* kh, uint8_t* vh, int i, float kvf, float vvf) {
+    Q4E_CHECK(i >= 0 && i < 256 && (i & 31) == (int) (threadIdx.x & 31) && blockDim.x >= 32 && (blockDim.x & 31) == 0 &&
+                  __activemask() == 0xffffffffu,
+              "q4e chk: kv_q8_store i=%d tid=%d block=%d mask=%08x\n", i, (int) threadIdx.x, (int) blockDim.x, __activemask());
+    float ak = fabsf(kvf), av = fabsf(vvf);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, o));
+        av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, o));
+    }
+    uint16_t skb, svb;
+    const float sk = kv_q8_scale(ak, skb), sv = kv_q8_scale(av, svb);
+    const int qk = sk > 0.f ? min(127, max(-127, __float2int_rn(kvf / sk))) : 0;
+    const int qv = sv > 0.f ? min(127, max(-127, __float2int_rn(vvf / sv))) : 0;
+    kr[i] = (uint8_t) (int8_t) qk, vr[i] = (uint8_t) (int8_t) qv;
+    if (kh) kh[i] = (uint8_t) (int8_t) qk, vh[i] = (uint8_t) (int8_t) qv;
+    if ((i & 31) == 0) {
+        const int b = i >> 5;
+        *(uint16_t*) (kr + 256 + 2 * b) = skb, *(uint16_t*) (vr + 256 + 2 * b) = svb;
+        if (kh) *(uint16_t*) (kh + 256 + 2 * b) = skb, *(uint16_t*) (vh + 256 + 2 * b) = svb;
+    }
+}
 // the dot of 4 signed bytes with y0..y3, in the order the kernels wrote it before
 __device__ __forceinline__ float dot_s8x4(uint32_t w, float y0, float y1, float y2, float y3) {
     const float4 f = s8x4(w);
@@ -195,7 +307,7 @@ __global__ void k_mv_q8(const int8_t* __restrict__ q, const __half* __restrict__
 // Q6_K quarter q: half n = q / 2 and runs (0, 2) or (1, 3): ql[64n + 32(q&1) + l], qh[32n + l].
 template <int TY>
 __device__ __forceinline__ float dotq(const uint8_t* __restrict__ b, int q, const float* __restrict__ x) {
-    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // values in order: quarter q is x[64 q ..]
+    if constexpr (iq_type(TY)) {   // values in order: quarter q is x[64 q ..]
         return iq_dot64<TY>(b, q, x + 64 * q);
     } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         int sc0, m0, sc1, m1;
@@ -226,7 +338,8 @@ __device__ __forceinline__ float dotq(const uint8_t* __restrict__ b, int q, cons
             }
         }
         return d * (sc0 * a0 + sc1 * a1) - dm * (m0 * s0 + m1 * s1);
-    } else {   // Q6_K
+    } else {   // Q6_K (padded layout; Q6_KX carries its scale pointer separately, see kq_dot)
+        static_assert(TY == T_Q6_K, "dotq: unsupported tensor type (Q6_KX is not read through dotq)");
         const int n = q >> 1, o = q & 1;
         const uint8_t* ql = b + 64 * n + 32 * o;
         const uint8_t* qh = b + 128 + 32 * n;

@@ -5,13 +5,15 @@
 #pragma once
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace q4e {
 
 enum GType : uint32_t {
-    G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q5_0 = 6, G_Q5_1 = 7, G_Q8_0 = 8, G_Q4_K = 12, G_Q5_K = 13, G_Q6_K = 14, G_IQ3_XXS = 18, G_IQ4_NL = 20, G_IQ3_S = 21, G_IQ4_XS = 23, G_BF16 = 30,
+    G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q5_0 = 6, G_Q5_1 = 7, G_Q8_0 = 8, G_Q4_K = 12, G_Q5_K = 13, G_Q6_K = 14,
+    G_IQ2_XXS = 16, G_IQ2_XS = 17, G_IQ3_XXS = 18, G_IQ4_NL = 20, G_IQ3_S = 21, G_IQ2_S = 22, G_IQ4_XS = 23, G_IQ1_M = 29, G_BF16 = 30,
     G_I32 = 26, G_NVFP4 = 40,
 };
 struct GTypeInfo { int block, bytes; };
@@ -43,9 +45,29 @@ public:
     std::vector<uint64_t> ua(const std::string& key) const;  // the same array as unsigned
     bool has(const std::string& key) const;
     const std::vector<std::string>& sa(const std::string& key) const;   // string arrays (the tokenizer's tokens)
+    // Strata's native MTP pack (a directory: dense.txt/dense.bin, experts.txt/experts.bin): adds the blk.40.* tensors
+    // under the names q4e reads (dense.txt's rows/cols are ne1/ne0; the expert blobs split into gate/up/down tensors)
+    void load_mtp_pack(const std::string& dir);
+    // Strata's unpacked trunk pack (a directory: index.txt + dense.bin): overrides the dense tensors it carries
+    // (kinds F32 / BF16 / F16; the GGUF-form rows stay from the mapped trunk). Routers are widened to F32.
+    void load_pack(const std::string& dir);
 private:
-    struct Map { void* base = nullptr; size_t size = 0; int fd = -1; };
+    struct Map {
+        void* base = nullptr;
+        size_t size = 0;
+        int fd = -1;
+        Map() = default;
+        Map(const Map&) = delete;
+        Map& operator=(const Map&) = delete;
+        Map(Map&& o) noexcept : base(o.base), size(o.size), fd(o.fd) { o.base = nullptr; o.size = 0; o.fd = -1; }
+        Map& operator=(Map&& o) noexcept;
+        ~Map();
+        void reset() noexcept;
+    };
+    struct OwnedDeleter { void operator()(uint8_t* p) const noexcept; };
+    using OwnedPtr = std::unique_ptr<uint8_t[], OwnedDeleter>;
     std::vector<Map> maps_;
+    std::vector<OwnedPtr> owned_;   // synthetic tensors made by load_mtp_pack / load_pack (64-byte aligned)
     std::map<std::string, GTensor> tensors_;
     std::map<std::string, int64_t> ints_;
     std::map<std::string, double> floats_;
@@ -54,6 +76,8 @@ private:
     std::map<std::string, std::vector<double>> farr_;
     std::map<std::string, std::vector<std::string>> sarr_;
     void load(const std::string& path, bool meta, bool extra = false);   // extra: only the tensors still missing
+    static Map map_ro(const std::string& path);            // throws on open/stat/mmap failure; RAII cleanup
+    static OwnedPtr alloc_owned(size_t bytes);             // 64-byte aligned owned buffer
 };
 
 }  // namespace q4e

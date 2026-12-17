@@ -2,12 +2,14 @@
 
 [← back to the README](../README.md)
 
-> ⚠️ **Measured on one machine only** (two Tesla P100 16 GB). Reports are welcome.
+> ⚠️ **Measured mostly on two Tesla P100 16 GB**; the sm_61 port on Titan Xp and two GTX 1080 Ti is in
+> [sm_61 cards](#sm_61-cards-titan-xp-and-gtx-1080-ti), and sections name the machine where it differs. Reports are welcome.
 
 **q4e** is an inference engine we wrote from scratch for **Qwen4-35B-A3B** (Unsloth's UD-Q4_K_XL) on two Tesla P100 16 GB,
-and since 8 Dec 2026 the engine `setup.sh` sets up for it. It serves **one conversation at a time, or several at once**: up
-to four decode together in one window, each with its own drafts (the model's MTP layer and prompt lookup), and every answer
-is the one that conversation gets alone, bit for bit. For one conversation it writes and edits code faster than
+and since 8 Dec 2026 the engine `setup.sh` sets up for it. It also builds and runs on Pascal `sm_61` cards (Titan Xp 12 GB,
+GTX 1080 Ti 11 GB; [below](#sm_61-cards-titan-xp-and-gtx-1080-ti)). It serves **one conversation at a time, or several at once**: up
+to four decode together in one window, each with its own drafts (the model's MTP layer and prompt lookup), and on the
+default f16 K/V path every answer is the one that conversation gets alone, bit for bit. For one conversation it writes and edits code faster than
 `strata-split-2`, reads faster, and writes a little slower right after a long read (below).
 
 It holds no Strata code. Strata's server (v0.2.9, taught Qwen4 by `engine-q35/serve_qwen4.py`) runs it over Strata's engine
@@ -20,7 +22,8 @@ line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasonin
 - `profile.json`: up to four at once, for a chat app and a coding agent together, a few users or a few agents.
 
 `strata-split-2`'s build for Qwen4-35B-A3B stays in this repository ([docs/QWEN4-35B.md](QWEN4-35B.md),
-`setup.sh --engine split`): it writes a little faster right after a long read (129 against 133 tok/s) and at 137k (124 against 116).
+`setup.sh --engine split`): q4e writes a little slower than it right after a long read (129 against 133 tok/s) and at 137k
+(116 against 124).
 
 ## Numbers (8 Dec 2026, 125 W a card)
 
@@ -173,8 +176,9 @@ either layer; only how many drafts stand changes.
     conversation in the table and do for it what a window of that conversation alone does, in one launch for all of them.
   - A window of four conversations with two rows each costs what a window of eight rows of one conversation costs
     (30.2 against 31.0 ms); graphs are made per row count, not per layout.
-- **Exact.** Each row's sums are those of the same row in a window of its conversation alone, so every answer is the one it
-  gets alone: checked with 2, 3 and 4 conversations, with MTP drafts, prompt lookup and both, and through the server.
+- **Exact on the default f16 K/V path (see [Correctness](#correctness) for the opt-in int8 cache).** Each row's sums are
+  those of the same row in a window of its conversation alone, so every answer is the one it gets alone: checked with 2, 3
+  and 4 conversations, with MTP drafts, prompt lookup and both, and through the server.
 - **Each conversation drafts for itself.**
   - The MTP layer runs over every row of the window right after it (on the cards, no step back to the host), so each
     conversation's first draft for its next window is ready; further drafts are one MTP window of a row per conversation.
@@ -192,7 +196,8 @@ either layer; only how many drafts stand changes.
   16 GB cards the four-chat config has one of 32,768 positions and two of 8,192). A prompt is read in slot 0 by the chunked
   read; the conversation there moves to a free slot first: the smallest that holds it with 2,048 positions to spare
   (`Q4E_SLOT_SPARE`), so the large one stays free for a long conversation. When slot 0's conversation is too long to move,
-  the new prompt is read in a free slot by the windows instead (slower, but the others keep writing).
+  the new prompt goes to a free slot: with `Q4E_READ_PARK=1` (the default) it is read through slot 0's chunks when that is
+  cheaper (slot 0's conversation parked meanwhile), otherwise by the windows (slower, but the others keep writing).
 - **A slot that fills** (since 10 Dec 2026; before, its reply ended there with `length`, an agent's step cut short): its
   conversation goes on in slot 0 when slot 0 is free; or, when slot 0's conversation fits the full slot with room to spare,
   the two change places (the full one is parked and brought back into slot 0, slot 0's moves over); else it is held, writing
@@ -219,21 +224,29 @@ either layer; only how many drafts stand changes.
 
 - **Drafted output equals undrafted output, bit for bit.** Every window size (1 to 16 tokens) has its own kernels and CUDA
   graph, and each token's sums are the same in every window size and in every layout of several conversations.
-- **K/V in f16**, as llama.cpp's default cache. First-token KL against llama.cpp on 16 prompts: median 0.00101, mean 0.0230,
+- **K/V in f16 by default**, as llama.cpp's default cache. First-token KL against llama.cpp on 16 prompts: median 0.00101, mean 0.0230,
   the same first token in 15 of 16 (with f32 K/V: 0.00099 / 0.0225 / 15). On 4 long prompts (2.5k-14k) against llama.cpp
-  with f32 K/V: mean KL 0.081.
+  with f32 K/V: mean KL 0.081. `Q4E_KV_INT8=1` opts into an 8-bit K/V cache (Q8_0-like blocks of 32): it is a quantized
+  memory trade-off, not bit-identical to f16, and the exactness statements here apply to the default f16 path.
 - **Two tiers give the same bits as one.** A 120k prompt read with a cache of 40,960 positions on the cards and the rest in
   host memory gives the same logits and tokens as with every position on the cards.
 - A prompt read by the windows in an extra slot (above) sums in f32 where the chunked read multiplies in f16: its first
   tokens can differ a little from the same prompt read in slot 0.
-- No lossy switch: every expert of every token is computed, every sum is f32 (the chunked read multiplies in f16 and adds in f32).
+- **Low-bit IQ experts** (IQ3_XXS, IQ2_XXS/XS/S, IQ1_M, IQ3_S, IQ4_XS): q4e decodes them with exact f32 helpers in the
+  window kernels and the sm_61 f32 prompt path where needed and keeps the sums in f32; the P100 chunked prompt read decodes
+  them to f16 and adds in f32 (above). `engine-q4e/tests/test_iq_dec32.cu` checks every decoder against its reference and
+  the load-time repack round-trip; `engine-q4e/tests/test_kv_int8.cu` checks the int8 K/V path.
+- **No lossy optimization is on by default on the P100/f16 path**: every expert of every token is computed, every sum is
+  f32 (the chunked read multiplies in f16 and adds in f32). The explicit exceptions are the opt-in `Q4E_KV_INT8` cache
+  (above) and the sm_61 build's default Q6_K→Q5_K conversion for Q6_K down experts (`Q4E_KEEP_Q6K`, below).
 
 ## How it works
 
 - **Both cards on every layer.** Each card holds half of every expert's FF, half of the GDN value heads, one of the two K/V
   heads and half of the vocabulary. Two partial-sum exchanges a layer go card to card (P2P).
 - **Windows of 1 to 16 tokens** run as CUDA graphs, with the MTP layer folded in after the head.
-- **Prompts are read in chunks** of 2048-4096 tokens, as two halves whose exchanges overlap the other half's work.
+- **Prompts are read in chunks** of 512-4096 tokens by free memory and config (1024-4096 on the P100 configs), as two halves
+  whose exchanges overlap the other half's work.
 - **QSA**, Qwen4's sparse attention: past 2,051 tokens a token attends to the 512 best blocks of 4 positions by the indexer's
   scores, and its own last block. Each card scores and selects for one half of a chunk; the selection reads again only the
   groups of blocks whose best score can be among the 512.
@@ -243,8 +256,12 @@ either layer; only how many drafts stand changes.
 
 ## Build and run
 
-Needs CUDA 12.x (CUDA 13 has no sm_60), g++ 13 or older, two P100 16 GB that can reach each other (P2P), and 64 GB of RAM
-(the K/V host tier is ~22 GB at 768k, the token tables ~12 GB, the parked conversations 8 GB).
+The default two-P100 16 GB configuration (the 768k profile) needs CUDA 12.x (CUDA 13 has no sm_60; Pascal stops at 12.9),
+a g++ accepted by that CUDA minor (12.0-12.3: g++ 12 or older; 12.4-12.7: 13 or older; 12.8+: 14 or older;
+`scripts/toolchain.sh` enforces this and picks `g++-13` when present), P2P between the cards (recommended; `Q4E_XCHG=host`
+works without it), and 64 GB of RAM (the K/V host tier is ~22 GB at 768k, the token tables ~12 GB, the parked
+conversations 8 GB). For Pascal GP102 cards (Titan Xp 12 GB, GTX 1080 Ti 11 GB) build with `ARCH=sm_61`: see
+[sm_61 cards](#sm_61-cards-titan-xp-and-gtx-1080-ti).
 
 ```bash
 bash engine-q4e/build.sh                                                # 6-10 minutes: engine-q4e/build/q4e
@@ -282,7 +299,8 @@ in Q4_K, Q6_K or BF16 become Q8_0 at load (each part of a fused matrix from its 
 as the MTP layer's), the PLE table in Q5_0 and the token table in Q4_K are read as they are, and adjacent column ranges are
 taken in one piece (its `ssm_out` is Q4_K, in 128-column heads). The MTP layer is a separate file there:
 `Q4E_EXTRA_GGUF=/path/to/mtp-Qwen4-35B-A3B-Q4_K_M.gguf` adds the tensors the model lacks and never replaces one. The fold
-stays off with a token table other than IQ4_NL. Unsloth's file takes none of these paths (its dense matrices are Q8_0, and
+stays off only for an unlisted token-table type (such as ggml-org's Q4_K); IQ4_NL, Q6_K and BF16 tables feed it.
+Unsloth's file takes none of these paths (its dense matrices are Q8_0, and
 the MTP layer's K-quants go through `k_to_q8` as before), so it loads to the same bytes. Checked on two Titan Xp only, not on
 P100 cards.
 
@@ -380,6 +398,31 @@ Checked on two P100 (12 Dec 2026, 16 prompts, greedy 64, `Q4E_PF=0`): with these
 before them (32 of 32 files), UD-Q5_K_XL and the abliterated file the same bits as the builds measured above; with MTP 2 each
 gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cpp's on 16 of 16 prompts (UD-Q4_K_XL: 15).
 
+### Low-bit IQ experts and Strata packs
+
+Since 15-16 Dec 2026, q4e reads the low-bit expert types of ISTA's GSQ-RCO Qwen4-35B-A3B release (and other trunks with
+the same types): IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M in the windows and in both prompt paths (f16 on P100, f32 on
+sm_61), plus IQ4_XS dense decoding on the host, IQ4_XS gate/up experts (as in UD-Q3_K_XL above) and a BF16 token table
+(with the MTP fold). Raw GGUF superblocks of the IQ3_XXS, IQ2_XXS, IQ2_XS, IQ2_S and IQ1_M types are repacked at load into
+compact, 4-byte-aligned records (IQ3_XXS 100 bytes for 256 values, IQ2_XXS 68, IQ2_XS 76, IQ2_S 84, IQ1_M 64); IQ3_S is
+moved from 110 into 112 bytes for aligned loads, and IQ4_XS is read as stored at 136 bytes. In the tested IQ3_XXS trunk
+this freed about 1.2 GB a card over the earlier padded 128-byte records. The sm_61 f32 prompt path decodes these experts
+with `iq_dec32`; `engine-q4e/tests/test_iq_dec32.cu` checks the decoders, analytical reference vectors, edge f16 scales
+and the repack round-trip.
+
+A trunk can be given as a GGUF (`--native`) plus Strata's native packs:
+
+- `--pack DIR` (or `Q4E_PACK_DIR`): Strata's unpacked trunk pack (`index.txt` + `dense.bin`). It overrides the dense
+  F32/BF16/F16 tensors from the trunk (BF16 router rows widened to F32); GGUF-form tensors stay from `--native`.
+- `--mtp DIR` (or `Q4E_MTP_DIR`): Strata's native MTP pack (`dense.txt`/`dense.bin`, `experts.txt`/`experts.bin`) as
+  `blk.40.*`. The `draft_vocab.bin` in that directory is the default drafter vocabulary unless `--draft-vocab` is given,
+  and it takes precedence over the `Q4E_DRAFT_VOCAB` environment variable; `--mtp nextn` takes the MTP layer from the
+  GGUF as before.
+- `--ple-gguf FILE`: sets `Q4E_EXTRA_GGUF` if unset; if `Q4E_EXTRA_GGUF` is already set to a different path, startup fails
+  with a conflict error (the separate PLE/ngram GGUF).
+- `--draft-vocab FILE` (or `Q4E_DRAFT_VOCAB`): ids the MTP drafter may offer. `engine/data/draft_vocab_en.bin` has 40,525
+  English/code ids and drafts faster than the pack's 106,299-id draft vocabulary; drafts never change the accepted output.
+
 ## Settings
 
 | Variable | Default (profile) | What |
@@ -400,18 +443,24 @@ gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cp
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
 | `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
+| `Q4E_PACK_DIR` (`--pack DIR`) | none | Strata's unpacked trunk pack (`index.txt`, `dense.bin`): overrides dense F32/BF16/F16 tensors and widens BF16 routers to F32; GGUF-form tensors stay from `--native` |
+| `Q4E_MTP_DIR` (`--mtp DIR`) | none | Strata's native MTP pack (`dense.txt`, `experts.txt`): adds the `blk.40.*` MTP layer; its `draft_vocab.bin` is the default draft vocabulary when present (`--mtp nextn` takes the layer from the GGUF) |
+| `Q4E_NO_MTP_LAYER=1` | off | loads no MTP layer (memory); `--spec` and `Q4E_MTP` are refused |
+| `Q4E_DRAFT_VOCAB` (`--draft-vocab FILE`) | pack's `draft_vocab.bin`, else `engine/data/draft_vocab_sl.bin` | token ids the MTP drafter may offer; precedence: `--draft-vocab` > pack's `draft_vocab.bin` > `Q4E_DRAFT_VOCAB` > `Q4E_MTP_DIR/draft_vocab.bin` > repository `engine/data/draft_vocab_sl.bin` > `./draft_vocab.bin`; `engine/data/draft_vocab_en.bin` (40,525 English/code ids) drafts faster than the pack's 106,299-id draft vocabulary; drafts do not change the accepted output |
+| `Q4E_TABLES_RAM=0` | off | keeps the PLE table in the GGUF mapping and copies only the token table (for the fold), instead of copying token and PLE tables (~11.8 GB) into RAM |
 | `Q4E_BATCH_CHAIN_MS` | 1.5 | the plan's price of an MTP chain step |
 | `Q4E_BATCH_PROF` | 0 | 1: each window of several conversations, its plan and ms, on stderr |
 | `Q4E_CTX` | `--max-context` | positions of K/V (a multiple of 256) |
 | `Q4E_KV_KEEP_MIB` | 1500 | card memory left beside K/V when every position fits on the cards |
 | `Q4E_KV_CACHE` | as fits | at most this many positions on the cards (tests) |
+| `Q4E_KV_INT8=1` | off (f16) | 8-bit K/V rows (Q8_0-like blocks of 32: 256 int8 values + 8 f16 scales = 272 bytes a row, K+V 544 bytes a position a layer a card vs 1,024 at f16). Opt-in quantized cache, not bit-identical to f16; halves K/V memory and lets 204,800 positions fit on 11 GB cards. QSA indexer keys stay f16 |
 | `Q4E_OFF=q6x` | no pad | Q6_K experts padded to 224 bytes a superblock as before 12 Dec (the same bits; default `T_Q6_KX`: no pad, ~0.4 GB a card less in UD-Q5_K_XL) |
 | `Q4E_CKP_LOAD=0` | at load | the recurrent states' checkpoint (~33 MB a card) taken at the first prompt read's end, as before 13 Dec (issue #56: on a card the K/V and the slots had filled, that allocation failed) |
 | `Q4E_MEMLOG=1` | off | the cards' free memory after a prompt read and after its checkpoint, on stderr |
 | `CUDA_MODULE_LOADING` | `EAGER` | q4e sets `EAGER` unless the environment says otherwise: every kernel's code (~40 MB a card) is on the cards before the K/V cache takes what is left, not loaded during the first prompt read |
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
-| `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |
+| `Q4E_DRAFT_MIN_P` | 0.3 | the MTP draft gate: drafts below this probability stop the chain (0.3 since the 16 Dec IQ3_XXS sweep; was 0.6) |
 | `Q4E_XCHG=host` | P2P (checked) | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM). Since 11 Dec (#49) the chunked read's copies between the cards take the host path too, and since 13 Dec the MTP layer stays folded into the window there too (the fold's argmax rows go through mapped host memory): the same bits. `Q4E_XCHG=p2p`: card to card even where the check finds it slower than host memory |
 | `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
 | `Q4E_P2P_CHECK=0` | check | skips only the child process's check (13 Dec). Before the engine touches CUDA it forks a process that turns peer access on, runs the 1 MiB test and a ping-pong between the cards card to card and through mapped host memory, each with a time limit. A CUDA error, a crash, a hang (`Q4E_P2P_TIMEOUT`, 45 s), zeros or stores that never arrive leave the engine on host memory with the reason in the log, instead of ending or hanging the load; P2P that works but takes over 1.25x host memory's round trip and 1 us more goes through host memory too. `Q4E_P2P_FAKE=crash\|hang\|zeros\|slow` acts out a failure (tests). Our two P100: ~2-4 s more at load |
@@ -434,8 +483,9 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 
 | Switch | Since | What |
 |---|---|---|
-| `scorep` | 7 Dec | QSA's block scores in the windows with the next tile of keys in flight (4.8-6.6x faster kernel; 137k −1.1 ms a window) |
+| `scorep` | 7 Dec | QSA's block scores in the windows with the next tile of keys in flight (4.8-6.6x faster kernel; 137k −1.1 ms a window). 16 Dec: 128 threads, 2 keys a thread, swizzled shared: 126k 57→40 µs kernel; engine 126k T4 −0.11 ms a window |
 | `kvrows` | 7 Dec | past the cards' K/V cache, the attention reads its rows straight from the fill's list |
+| `selfu` | 16 Dec | QSA's deep selection in one kernel (`k_sel_fused`, group-key and candidate float-value histograms + warp-0 exact select + bitmap lists, fallback `sel_pass` on overflow): same lists; compact code (2586 SASS) for cold instruction fetch; engine 126k nsys 24.54 → 17.37 µs a call (-29.2%, ~0.072 ms a window), greedy output on a 68k-token prompt identical (`Q4E_OFF=selfu` keeps the old bound + fin pair) |
 | `selfast` | 7 Dec | QSA's deep selection writes its list from a bitmap instead of sorting it (137k −0.14 ms a window) |
 | `i1` | 7 Dec | the indexer's q and k as one BF16 projection and one norm / RoPE launch in the long windows; the BF16 weights (the indexer's, PLE's) read in their own type by the chunked read too, so their F32 copies are gone: ~109 MB a card more for the K/V cache (a 36k window −1.8 %, 137k −1.6 %) |
 | `a3cs` | 7 Dec | the attention's combine stages its blocks' maxima and sums first (`k_w_attn3c`: 10.9 → 7.3 µs a layer at 36k) |
@@ -445,6 +495,10 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 | `rbf` | 8 Dec | the router's weights read as the BF16 they are: the GGUF stores them as F32 with every low half 0 (checked at load, else F32), 1 MB a layer instead of 2 (windows of 1 / 2 / 4 rows −0.08 / −0.12 / −0.11 ms) |
 | `gq8w` | 8 Dec | the windows' dense Q8 products in blocks of 16 warps from 3 rows on: a window's x left room for one block of 8 warps an SM at 4 rows, too few to hide the loads; a row is still one warp's (windows of 3 / 4 / 5 rows −0.17 / −0.25 / −0.40 ms; with `rbf` fresh writing +1.7 %) |
 | `a3p` | 8 Dec | the windows' attention loads its next tile's K / V rows while it sums the current one |
+| `hcb2` | 16 Dec | the windows' hyper-connection back kernel split into `k_w_lo` + the smaller `k_hcBsl` (fits in the instruction cache when fetched cold after big kernels): same bits; paired direct bench T 3 −0.30 ms, T 4 −0.43 ms (~2 %); `Q4E_OFF=hcb2` restores `k_hcB` |
+| `xw8` | 8 Dec (16 Dec: T 1 only) | tagged 8-byte exchange; since 16 Dec tagged only at T 1 (`Q4E_XW8_MAX=3` restores T 1-3) and T 2-4 use vectorized float4 exchange slots (`__ldcv`), halving the bytes each way on narrow PCIe links: same bits |
+| `bk2` | 16 Dec | the Q6_K output / drafter head's matvec (`k_bk_q6r_512`, 512-thread block, full-K X staged once in a padded float4 shared layout, scales from shifts): same bits; standalone T 4 1.33 → 0.783 ms (1.69×), T 3 1.10 → 0.757 ms; 126k direct window T 4 −0.90 ms (incl. `scorep`'s −0.11), T 3 −0.51 ms |
+| `gq8r` | 16 Dec | the windows' dense Q8 products for 3 / 4 rows (`k_gq8r`, 2 rows a warp, 12-warp blocks, chunk-outer 512-column loop not unrolled, packed swizzled X, 32,768 B shared at T 4, 2 blocks an SM): same bits; standalone T 4 M 512 / 2048 / 4608 / 6176 11.3 / 25.5 / 48.3 / 59.9 → 8.0 / 20.3 / 37.7 / 46.7 µs, T 3 M 2048 19.9 → 18.1 µs; 126k direct window T 4 −0.30 ms (−1.5 %), T 3 −0.08 ms; 10k T 4 −0.15, T 3 −0.12 ms |
 
 `Q4E_PF_QSAP=0` turns off the read's counterpart of `a3p` (`k_pf_qsap`, on since 8 Dec: the 36k read −2 %, 137k −1.8 %).
 `Q4E_PF_QSA2=1` (above, in both configs since 16 Dec) takes the place of both; without it the engine runs `k_pf_qsap` as before.
@@ -505,7 +559,22 @@ that node while the other stayed free; the kernel then evicted the page cache an
 one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install it with `apt install numactl`.
 
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
-with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
+with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation). Unit tests
+`engine-q4e/tests/test_iq_dec32.cu` and `engine-q4e/tests/test_kv_int8.cu` are plain nvcc executables (not part of
+`build.sh`). Build them from the repo root with your CUDA 12.x toolkit and host compiler, for example:
+
+```bash
+CUDA=/path/to/cuda CXX=g++-13   # a CUDA 12.x toolkit and its accepted host compiler
+ARCH=sm_61                      # sm_60 for P100; sm_61 for Titan Xp / GTX 1080 Ti
+"$CUDA/bin/nvcc" -O2 -std=c++17 -arch="$ARCH" -ccbin "$CXX" -DQ4E_TITAN \
+    -U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -diag-suppress 177 \
+    engine-q4e/tests/test_iq_dec32.cu -o /tmp/test_iq_dec32
+/tmp/test_iq_dec32
+```
+
+`Q4E_TITAN` exposes the `iq_dec32` helpers this test checks (use it for both architectures). The same line builds
+`test_kv_int8.cu` with `-o /tmp/test_kv_int8`; the `-U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L` flags are
+needed on glibc 2.41 and harmless elsewhere. The header comments in each test file have the complete build line.
 
 ## Parked conversations
 
@@ -549,36 +618,45 @@ without reasoning, two pictures in one request, a follow-up question, a 1920 x 1
 are the same to the character, the others part after a few tokens, as text does between the two engines. Picture requests
 sent at the same time as others (moved into a slot while writing, read beside another conversation) answered the same as alone.
 
-## Titan Xp (sm_61, 12 GB cards)
+## sm_61 cards: Titan Xp and GTX 1080 Ti
 
-`ARCH=sm_61 bash engine-q4e/build.sh` builds q4e for two Titan Xp 12 GB (GP102) and ggml-org's GGUF
-([above](#ggml-orgs-gguf)). That build defines `Q4E_TITAN`, and everything in this section sits behind `#ifdef Q4E_TITAN`:
-the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN` on `q4e.cu`, `q4e_pf.cuh` and
-`q4e_pf_read.cuh` gives them back byte for byte). Checked on one machine only: an X79 board, Xeon E5-2697 v2 (AVX, no AVX2),
-64 GB DDR3, 2 × Titan Xp on PCIe 3.0 x16 (P2P works), driver 580, CUDA 12.9.
+`ARCH=sm_61 bash engine-q4e/build.sh` builds q4e for GP102 cards — two Titan Xp 12 GB or two GTX 1080 Ti 11 GB — and
+ggml-org's GGUF ([above](#ggml-orgs-gguf)). That build defines `Q4E_TITAN`; the Titan-specific limits below sit behind
+`#ifdef Q4E_TITAN`, and the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN` on `q4e.cu`,
+`q4e_pf.cuh` and `q4e_pf_read.cuh` gives them back byte for byte). The `Q4E_KV_INT8` cache and the low-bit IQ support are
+not Titan-only. On a glibc 2.41 host with CUDA 12.8, the CUDA compile may need
+`Q4E_NVFLAGS="-U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L"`; `build.sh` applies `Q4E_NVFLAGS` only to the CUDA
+compile/link, not to the host `.cpp` files.
+
+### Titan Xp 12 GB: ggml-org Q4_K_M at 64k
+
+Checked on one machine: an X79 board, Xeon E5-2697 v2 (AVX, no AVX2), 64 GB DDR3, 2 × Titan Xp on PCIe 3.0 x16 (P2P works),
+driver 580, CUDA 12.9.
 
 - **12 GB instead of 16.** The Q6_K down experts (20 of ggml-org's layers) become Q5_K at load, with a port of llama.cpp's
-  `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K=1`
-  keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size; `Q4E_GRAPH_T`: exact graphs only up to
-  that size; the reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
-  `Q4E_NVFLAGS`); the two-tier K/V threshold follows `Q4E_PF_CHUNK`; `Q4E_NO_MTP_LAYER=1` loads no MTP layer.
+  `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K`
+  set, to any value, keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size (ignored when the
+  `Q4E_LOOKUP` environment variable is set); `Q4E_GRAPH_T`: exact graphs only up to that size; the reader's K/V staging
+  in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through `Q4E_NVFLAGS`); the two-tier K/V
+  threshold follows `Q4E_PF_CHUNK`; `Q4E_NO_MTP_LAYER=1` loads no MTP layer.
 - **The prompt read in f32.** GP102 runs FP16 arithmetic at 1/64 of the f32 rate, and the f16 product read prompts at
   40 tokens/s. `k_gemm32` is the same tiled product with the weights decoded to f32 and FFMA, its shared memory in two planes of
   float4 within sm_61's 48 KB: 810-860 tokens/s. `Q4E_PF32=0` goes back to the f16 product, `Q4E_PF32_MOE=1` takes 16-slot
-  expert tiles (+3 %), `Q4E_PF_CFG` picks the dense tile shape. First-token KL against reading the same prompts through the
+  expert tiles (in the profile; later paired runs showed no robust difference from the 32-slot default), `Q4E_PF_CFG` picks
+  the dense tile shape. First-token KL against reading the same prompts through the
   decode windows (6 prompts): 0.025, the f16 reader's 0.030.
 
-The 64k server on 2 × 12 GB (Strata 0.2.29's server, one chat at a time):
+The 64k server on 2 × 12 GB (Strata v0.2.9's server, one chat at a time):
 
 ```
 Q4E_EXTRA_GGUF=/path/to/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
 Q4E_PF=1 Q4E_PF_CHUNK=512 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1     # 1,024-token chunks do not fit
 Q4E_KV_CACHE=6144 Q4E_KV_KEEP_MIB=300 Q4E_KV_KEEP_TIER_MIB=300 Q4E_SNAP_T=5 Q4E_GRAPH_T=4
---native Qwen4-35B-A3B-Q4_K_M.gguf --mtp nextn --draft-vocab draft_vocab_latin.bin --max-context 65536 --spec 3
+--native Qwen4-35B-A3B-Q4_K_M.gguf --mtp nextn --draft-vocab engine/data/draft_vocab_en.bin --max-context 65536 --spec 3
 --conversation-cache-mib 0
 ```
 
-Measured on 11 Dec 2026 (q4e) and 8-9 Dec (the others), same cards and same GGUF, through Strata 0.2.29's server
+Measured on 11 Dec 2026 (q4e) and 8-9 Dec (the others), same cards and same GGUF, through Strata v0.2.9's server
 (llama-server for llama.cpp), thinking off. Writing: median of six 400-token answers. Energy: CPU package (RAPL) plus both
 cards while writing. Reading: a 17,699-token prompt with a word hidden in it, found by every engine. Coding: twelve Python
 exercises with unit tests, two rounds, temperature 0.2.
@@ -587,12 +665,128 @@ exercises with unit tests, two rounds, temperature 0.2.
 |---|---|---|---|---|
 | llama.cpp b12974 | 45.2 | 6.9 | 1,150 | 21/24 |
 | llama.cpp b12974, MTP | 53.0 | 6.4 | 912 | 20/24 |
-| Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
+| Strata v0.2.9, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
 | **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
 
-Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
-only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
-fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
+Limits of this 64k Q4_K_M configuration: no pictures (the 24 GB cards below do take them); prompts read slower than
+llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; 64k of context (K/V past 6,144 positions in host
+memory; 128k did not fit with the MTP layer's K/V on the cards); Pascal stops at driver 580 and CUDA 12.9. A GTX
+1080 Ti's 11 GB will most likely not fit this Q4_K_M configuration (see the IQ3_XXS section below).
+
+### GTX 1080 Ti 11 GB: IQ3_XXS (GSQ-RCO) at 204,800 positions
+
+Checked on one machine: an ASRock X570S PG Riptide board, Ryzen 9 5900X (AVX2), 64 GB DDR4, Debian 13 (kernel 6.12),
+two GTX 1080 Ti 11 GB (one on PCIe 3.0 x2, one on x16; P2P works), driver 580.95.05, CUDA 12.8, g++ 13, glibc 2.41.
+The 11 GB cards use the IQ3_XXS trunk with compact low-bit expert records and the 8-bit K/V cache:
+
+- **Weights:** an IQ3_XXS GSQ-RCO trunk (`trunk40.gguf`; ISTA's Qwen4-35B-A3B release is the reference) with Strata's
+  native `--pack` and `--mtp` packs plus the separate PLE/ngram Q8_0 GGUF (when the trunk lacks those tensors) through
+  `Q4E_EXTRA_GGUF` or `--ple-gguf`. These files are external: `setup.sh` does not download them or write this profile.
+  Obtain the trunk, its Strata trunk pack and native MTP pack (`mtp-rt-blk40` for the reference trunk) and the ngram
+  Q8_0 GGUF from the IQ3_XXS release/Strata, then point the profile at them. Raw IQ superblocks are repacked into
+  compact aligned records at load ([above](#low-bit-iq-experts-and-strata-packs)), freeing about 1.2 GB a card in the
+  tested trunk over the earlier padded records. The trunk has no `nextn` tensors, so the MTP layer comes from the
+  native MTP pack.
+- **K/V in int8:** `Q4E_KV_INT8=1` halves the K/V rows (272 bytes a row, 544 bytes a position a layer a card, versus 1,024
+  bytes at f16); with it all 204,800 positions fit on the cards (`K/V for 204800 positions: on the cards`, 404 MB free
+  when serving). This is the quantized cache described in [Correctness](#correctness), not the exact f16 default.
+- **Drafting:** `Q4E_DRAFT_MIN_P=0.3` (default) with the 40,525-id `engine/data/draft_vocab_en.bin` draft vocabulary gave the
+  best short-prompt speed in the 16 Dec sweep on an IQ3_XXS GSQ-RCO trunk in this format.
+
+The profile is manual (Strata's server, one chat), e.g. `/path/to/profile-iq3_xxs.json`. Keep the model, packs and
+vocabulary at absolute paths: the profile's `cwd` is q4e's directory, so a relative `engine/data/...` path would not
+resolve. Start it with `bash run.sh /path/to/data --config /path/to/profile-iq3_xxs.json`:
+
+```json
+{
+  "tokenizer": "/path/to/data/prep/tokenizer",
+  "model_name": "qwen4-35b-a3b-iq3_xxs",
+  "family": "qwen4",
+  "port": 8080,
+  "gpu": "0,1",
+  "drafting": "mtp",
+  "lib_dirs": [],
+  "exe": "/path/to/Scream-P100/engine-q4e/build/q4e",
+  "cwd": "/path/to/Scream-P100/engine-q4e",
+  "log": "/path/to/data/logs/q4e.log",
+  "args": [
+    "--native", "/path/to/Qwen4-35B-A3B-trunk40.gguf",
+    "--pack", "/path/to/Qwen4-35B-A3B-iq3_xxs",
+    "--mtp", "/path/to/mtp-rt-blk40",
+    "--draft-vocab", "/path/to/Scream-P100/engine/data/draft_vocab_en.bin",
+    "--max-context", "204800",
+    "--spec", "3",
+    "--conversation-cache-mib", "0"
+  ],
+  "env": {
+    "Q4E_PF": "1",
+    "Q4E_PF_CHUNK": "1024",
+    "Q4E_PF_TSKIP": "1",
+    "Q4E_PF32_MOE": "1",
+    "Q4E_KV_INT8": "1",
+    "Q4E_KV_CACHE": "204800",
+    "Q4E_KV_KEEP_MIB": "150",
+    "Q4E_KV_KEEP_TIER_MIB": "150",
+    "Q4E_SNAP_T": "4",
+    "Q4E_GRAPH_T": "4",
+    "Q4E_DRAFT_MIN_P": "0.3",
+    "Q4E_TABLES_RAM": "0",
+    "Q4E_EXTRA_GGUF": "/path/to/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+  }
+}
+```
+
+The measurements below (17 Dec 2026) use a second IQ3_XXS GSQ-RCO trunk in this layout — its own `--pack` and
+matching MTP pack, with `--draft-vocab engine/data/draft_vocab_en.bin` — and the 200K int8-KV profile above unless
+stated otherwise. An earlier 16 Dec run on ISTA's reference trunk and pack with the pack's 106,299-id
+`draft_vocab.bin` (same settings, four prompts of 9,888 / 34,388 / 65,490 / 125,627 tokens) gave reading/writing
+826.3/137.9, 822.7/131.3, 813.9/116.7 and 793.2/104.7 tokens/s.
+
+**How these were measured**
+
+1. Build with `ARCH=sm_61` (above), put the trunk, its pack, its MTP pack, the ngram Q8_0 GGUF and the vocabulary at
+   absolute paths in the profile JSON (above, replacing the placeholder paths), and start
+   `bash run.sh /path/to/data --config /path/to/profile-iq3_xxs.json`; wait for `/health` to say `"loaded": true`.
+   Server timings (items 2 and 3) are single-chat (nothing else using the cards) through
+   `POST /v1/chat/completions` with the profile's model name, `temperature: 0`, no cached prefix on the sweep prompts,
+   and the server's own `timings`: reading is `timings.prompt_per_second` (`prompt_n` / `prompt_ms`), writing is
+   `timings.predicted_per_second` (`predicted_n` / `predicted_ms`, MTP drafts included). `usage.prompt_tokens` gives the
+   prompt length.
+2. **Server prompt sweep** (Strata's server, `max_tokens: 64`): the corpus is `engine-q4e/src/*` in sorted filename
+   order, joined with `// ==== filename ====` headers. For targets of 8k / 32k / 64k / 128k tokens, take a slice of
+   the corpus with about 3 characters per token — calibrated after each request from its actual token count
+   (`chars / (prompt_tokens - 25)`) — at a different offset per prompt, and prefix each with
+   `Benchmark task N (target context T tokens, nonce ...). Review this code:`. One fresh request per size:
+
+   | prompt tokens | reading, tokens/s | writing, tokens/s | drafts accepted |
+   |---|---|---|---|
+   | 9,879 | 813.9 | 164.9 | 45 / 53 |
+   | 33,656 | 812.8 | 144.9 | 43 / 58 |
+   | 66,249 | 802.5 | 114.7 | 39 / 63 |
+   | 126,314 | 785.8 | 101.0 | 37 / 61 |
+
+3. **Live HTTP code-review prompt** (Strata's server, `max_tokens: 128`): the first 8,506 characters of the same
+   corpus after `Review this code for correctness and performance problems:`, sent twice to the same running server.
+   Cold (fresh prefix): 3,133 prompt tokens read in 3,838.5 ms (816.2 tok/s), 128 generated in 928.9 ms =
+   **137.8 tok/s**; warm (3,132 cached + 1 read in 12.2 ms): 128 generated in 911.3 ms = **140.5 tok/s**; 123 drafts
+   offered and 80 accepted in both.
+4. **Direct serve (no HTTP):** run the same binary as a subprocess with `--serve --native ... --pack ... --mtp ...
+   --draft-vocab .../engine/data/draft_vocab_en.bin --max-context 32768 --spec 3 --conversation-cache-mib 0
+   --layer-split auto`, with `Q4E_PF=1 Q4E_PF_CHUNK=1024 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1 Q4E_KV_CACHE=32768
+   Q4E_KV_KEEP_MIB=150 Q4E_KV_KEEP_TIER_MIB=150 Q4E_SNAP_T=4 Q4E_GRAPH_T=4 Q4E_KV_INT8=1 Q4E_TABLES_RAM=0
+   Q4E_DRAFT_MIN_P=0.3 Q4E_EXTRA_GGUF=.../ngram-Q8_0.gguf`. On one load, send `GEN 128 temperature=0 <token ids>`
+   three times on stdin for a fixed 700-token real prompt and (in a separate load) a fixed 164-token coding prompt;
+   the `DONE` lines give generated tokens and generation ms; the mean of the two warm repeats is **185.1 tok/s** for
+   the real prompt (184.97 and 185.27; 38 rounds, 89 of 98 drafts accepted) and **146.8 tok/s** for coding (146.70 and
+   146.99; 48 rounds, 79 of 128 accepted). This is a direct harness capped at 32,768 positions, not the
+   204,800-position server profile.
+5. The prompt read is in f32 on GP102; `Q4E_PF32_MOE=1` (16-slot expert tiles) is in the profile, and the exact
+   `iq_dec32` decoder feeds the f32 prompt path for the IQ experts.
+
+Limits: pictures were not tried on this profile; Pascal stops at driver 580 and CUDA 12.9; one card sat in a PCIe 3.0 x2
+slot (exact f32 exchanges are kept — no lossy compression). 204,800 positions is the size of the documented IQ3_XXS
+profile; a 262,144-position IQ3_XXS profile with the same int8 K/V cache also loaded and ran on these 11 GB cards
+(not benchmarked).
 
 ## Tesla P40 (sm_61, 24 GB cards)
 
@@ -698,6 +892,9 @@ Two things worth knowing before running one for a week:
   by `setup.sh`, retries for up to ~40 minutes, a try a second). A fifth conversation waits for a free slot.
 - One conversation writes a little slower than on `strata-split-2` right after a long read (129 against 133 tok/s) and at
   137k of context (116 against 124); everywhere else it is as fast or faster.
+- On sm_61, the tested 204,800-position profile on 11 GB cards uses the opt-in int8 K/V cache; the exact f16 cache fits less
+  context there. Pictures were not tried, and contexts above 204,800 were not benchmarked, on the 1080 Ti profile (a
+  262,144-position profile also loaded and ran).
 - Two cards only.
 
 ## Credits

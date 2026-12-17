@@ -207,6 +207,11 @@ void kq_dispatch(int type, F&& f) {
         case T_Q6_KX: f(std::integral_constant<int, T_Q6_KX>{}); break;   // the experts' Q6_K without the pad
         case T_IQ3_S: f(std::integral_constant<int, T_IQ3_S>{}); break;   // UD-Q3_K_XL's gate/up experts
         case T_IQ4_XS: f(std::integral_constant<int, T_IQ4_XS>{}); break;
+        case T_IQ3_XXS: f(std::integral_constant<int, T_IQ3_XXS>{}); break;   // ISTA GSQ-RCO's experts (15 Dec 2026)
+        case T_IQ2_XXS: f(std::integral_constant<int, T_IQ2_XXS>{}); break;
+        case T_IQ2_XS: f(std::integral_constant<int, T_IQ2_XS>{}); break;
+        case T_IQ2_S: f(std::integral_constant<int, T_IQ2_S>{}); break;
+        case T_IQ1_M: f(std::integral_constant<int, T_IQ1_M>{}); break;
         default: throw std::runtime_error("q4e-pf: experts of type " + std::to_string(type));
     }
 }
@@ -445,6 +450,8 @@ struct Chunk {
             const bool deep = b.selb.h && nvl >= SEL_DEEP, bnd = deep && bound_on();
             float* gm = bnd ? b.selb.gm : nullptr;
             const int gms = ss / SEL_G;
+            const int sel_nw = (nvl + 31) >> 5;
+            const bool sfused = bnd && sel_fused_on() && (size_t) sel_nw * 4 + 35584 <= 49152;
             for (int t0 = 0; t0 < Tq; t0 += qd) {
                 const int tn = std::min(qd, Tq - t0);
                 if (sc8_on())
@@ -455,14 +462,19 @@ struct Chunk {
                                                                                                           r0 + t0, tn, b.isc, ss, gm, gms);
                 amark(b, "attn: index scores");
                 if (deep) {   // over many blocks a token (k_sel_*, the same selection; counts cleared: the pool is shared)
-                    if (bnd) k_sel_bound<<<tn, 1024, 0, b.st>>>(b.isc, ss, gm, gms, b.dposq, b.dTq, b.selb, t0);
+                    if (sfused)
+                        k_sel_fused<true><<<tn, 1024, (size_t) sel_nw * 4, b.st>>>(b.isc, ss, gm, gms, b.dposq, b.pl + (size_t) t0 * QSA_PL,
+                                                                                  b.pln + t0, b.dTq, b.selb, t0);
                     else {
-                        CK(cudaMemsetAsync(b.selb.h, 0, (size_t) tn * SEL_BINS * 4, b.st));
-                        CK(cudaMemsetAsync(b.selb.cnt, 0, (size_t) tn * 16, b.st));
-                        k_sel_hist<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, b.dposq, b.dTq, b.selb, t0);
-                        k_sel_cand<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, b.dposq, b.dTq, b.selb, t0);
+                        if (bnd) k_sel_bound<<<tn, 1024, 0, b.st>>>(b.isc, ss, gm, gms, b.dposq, b.dTq, b.selb, t0);
+                        else {
+                            CK(cudaMemsetAsync(b.selb.h, 0, (size_t) tn * SEL_BINS * 4, b.st));
+                            CK(cudaMemsetAsync(b.selb.cnt, 0, (size_t) tn * 16, b.st));
+                            k_sel_hist<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, b.dposq, b.dTq, b.selb, t0);
+                            k_sel_cand<<<dim3(SEL_NB, tn), 256, 0, b.st>>>(b.isc, ss, b.dposq, b.dTq, b.selb, t0);
+                        }
+                        k_sel_fin<<<tn, 1024, 0, b.st>>>(b.isc, ss, b.dposq, b.pl + (size_t) t0 * QSA_PL, b.pln + t0, b.dTq, b.selb, t0);
                     }
-                    k_sel_fin<<<tn, 1024, 0, b.st>>>(b.isc, ss, b.dposq, b.pl + (size_t) t0 * QSA_PL, b.pln + t0, b.dTq, b.selb, t0);
                     idx_sel1(tn, b.st, b.isc, ss, b.dposq, b.pl + (size_t) t0 * QSA_PL, b.pln + t0, b.dTq, t0, SEL_DEEP, nvl);
                 } else {   // k_idx_sel, with Q4E_SELR=1 k_idx_selr (the same lists)
                     idx_sel1(tn, b.st, b.isc, ss, b.dposq, b.pl + (size_t) t0 * QSA_PL, b.pln + t0, b.dTq, t0, 0, nvl);
@@ -481,11 +493,12 @@ struct Chunk {
     static void stage_rows(Stage& sg, const Layer& L, int s, int r0, int r1, cudaStream_t st) {
         r1 = std::min(r1, (s + 1) * QSA_SEG);
         if (r1 <= r0) return;
-        const size_t off = (size_t) (r0 - s * QSA_SEG) * 256;
+        const size_t off = (size_t) (r0 - s * QSA_SEG) * kv_row_hs();
+        const size_t nbytes = (size_t) (r1 - r0) * kv_row_bytes_h();
         CK(cudaEventRecord(sg.freed, st));
         CK(cudaStreamWaitEvent(sg.cs, sg.freed, 0));
-        CK(cudaMemcpyAsync(sg.K[s & 1] + off, L.kt.Kh + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyHostToDevice, sg.cs));
-        CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyHostToDevice, sg.cs));
+        CK(cudaMemcpyAsync(sg.K[s & 1] + off, L.kt.Kh + (size_t) r0 * kv_row_hs(), nbytes, cudaMemcpyHostToDevice, sg.cs));
+        CK(cudaMemcpyAsync(sg.V[s & 1] + off, L.kt.Vh + (size_t) r0 * kv_row_hs(), nbytes, cudaMemcpyHostToDevice, sg.cs));
         CK(cudaEventRecord(sg.ready[s & 1], sg.cs));
     }
     // QSA's attention of nb halves of one card (one stream) after their attn_pre: with two tiers each segment is staged once for all
@@ -725,8 +738,8 @@ struct Reader {
             if (en.kv_tier) {   // two tiers: the attention's segments staged from host memory (2 x 64 MB)
                 Stage& sg = stage[c];
                 for (int i = 0; i < 2; ++i) {
-                    sg.K[i] = halloc((size_t) QSA_SEG * 256);
-                    sg.V[i] = halloc((size_t) QSA_SEG * 256);
+                    sg.K[i] = halloc((size_t) QSA_SEG * kv_row_hs());
+                    sg.V[i] = halloc((size_t) QSA_SEG * kv_row_hs());
                     CK(cudaEventCreateWithFlags(&sg.ready[i], cudaEventDisableTiming));
                 }
                 CK(cudaEventCreateWithFlags(&sg.freed, cudaEventDisableTiming));
@@ -1274,11 +1287,18 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     const char* cv = std::getenv("Q4E_PF_CHUNK");
     // 256 .. 8192: a chunk under 128 tokens goes as one piece, larger than a half's buffers of a chunk under 245; k_kv_claim's lists
     // hold a half of 8192's blocks (6 Dec: no bounds before)
-    int tm = cv ? std::min(8192, std::max(256, std::atoi(cv))) : 2048;
+    int tm = cv ? env_int("Q4E_PF_CHUNK", 2048, 256, 8192) : 2048;
     if (!cv && !slots) {
-        const size_t keep = (size_t) (std::getenv("Q4E_PF_KEEP_MIB") ? std::atoi(std::getenv("Q4E_PF_KEEP_MIB")) : 400) << 20;
+        const size_t keep = env_mib("Q4E_PF_KEEP_MIB", 400);
+        // a card's two-tier staging (Reader's Stage: 2 buffers x K/V rows of kv_row_bytes_h, and the gather's maps when on)
+        size_t stage_b = 0;
+        if (en.kv_tier) {
+            stage_b = 4 * (size_t) QSA_SEG * kv_row_bytes_h();
+            if (gather_on())
+                stage_b += 4 * (size_t) QSA_SEG + 2 * sizeof(int) + 4 * (size_t) ((MAXPOS + QSA_SEG - 1) / QSA_SEG) * (QSA_SEG / 128);
+        }
         for (int c : {4096, 3072})
-            if (2 * Bufs::bytes((c + 1) / 2 + 4, mtp) + keep < fr) { tm = c; break; }
+            if (2 * Bufs::bytes((c + 1) / 2 + 4, mtp) + keep + stage_b < fr) { tm = c; break; }
     }
     const char* mv = std::getenv("Q4E_PF_MIN");
     en.pf_min = mv ? std::max(1, std::atoi(mv)) : 32;

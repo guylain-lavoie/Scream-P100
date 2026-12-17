@@ -87,11 +87,42 @@ __device__ __forceinline__ void iq_load(const uint8_t* __restrict__ b, int j, Ra
         const uint2 b0 = __ldg((const uint2*) (p + 16)), b1 = __ldg((const uint2*) (p + 24));
         r.a = make_uint4(a0.x, a0.y, a1.x, a1.y);
         r.b = make_uint4(b0.x, b0.y, b1.x, b1.y);
-    } else {
+    } else if constexpr (TY == T_IQ3_S) {
         r.a = __ldg((const uint4*) (b + IQ3S_QS + 16 * j));
         const uint2 sg = __ldg((const uint2*) (b + IQ3S_SG + 8 * j));
         r.c.x = sg.x, r.c.y = sg.y;
         r.b = __ldg((const uint4*) (b + IQ3S_QH));
+    } else if constexpr (TY == T_IQ1_M) {
+        r.a = __ldg((const uint4*) (b + 16 * j));
+        r.b = r.c = make_uint4(0, 0, 0, 0);
+        r.s = 0;
+    } else if constexpr (TY == T_IQ3_XXS) {
+        const uint8_t* p = b + 16 * j;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        const uint8_t* pa = b + 64 + 8 * j;
+        r.b = make_uint4(iq_ld32(pa), iq_ld32(pa + 4), iq_ld16(b + 96), 0);
+        r.c = make_uint4(0, 0, 0, 0);
+        r.s = 0;
+    } else if constexpr (TY == T_IQ2_XXS) {
+        const uint8_t* p = b + 16 * j;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        r.b = make_uint4(iq_ld16(b + 64), 0, 0, 0);
+        r.c = make_uint4(0, 0, 0, 0);
+        r.s = 0;
+    } else if constexpr (TY == T_IQ2_XS) {
+        const uint8_t* p = b + 16 * j;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        r.b = make_uint4(iq_ld16(b + 64 + 2 * j) | (iq_ld16(b + 72) << 16), 0, 0, 0);
+        r.c = make_uint4(0, 0, 0, 0);
+        r.s = 0;
+    } else if constexpr (TY == T_IQ2_S) {
+        const uint8_t* p = b + 16 * j;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        r.b = make_uint4(iq_ld16(b + 64 + 2 * j) | (iq_ld16(b + 72 + 2 * j) << 16), iq_ld16(b + 80), 0, 0);
+        r.c = make_uint4(0, 0, 0, 0);
+        r.s = 0;
+    } else {
+        static_assert(TY != TY, "iq_load: unsupported IQ type");
     }
 }
 // the unit's 32 values to f16 as q8_dec does: int8 values exact in f16, times the block's scale (one rounding of the product)
@@ -121,7 +152,7 @@ __device__ __forceinline__ void iq_dec(const Raw& r, int j, int h, uint4* out) {
             out[2 * i] = make_uint4(cv(v[0], dd, 0x4140u), cv(v[0], dd, 0x4342u), cv(v[1], dd, 0x4140u), cv(v[1], dd, 0x4342u));
             out[2 * i + 1] = make_uint4(cv(v[2], dd, 0x4140u), cv(v[2], dd, 0x4342u), cv(v[3], dd, 0x4140u), cv(v[3], dd, 0x4342u));
         }
-    } else {   // IQ3_S
+    } else if constexpr (TY == T_IQ3_S) {
         __half_raw dr;
         dr.x = (unsigned short) (r.b.w & 0xFFFFu);
         const float d = __half2float(__half(dr));
@@ -143,6 +174,107 @@ __device__ __forceinline__ void iq_dec(const Raw& r, int j, int h, uint4* out) {
                 out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));
             }
         }
+    } else if constexpr (TY == T_IQ3_XXS) {
+        const float d = iq_h16(r.b.z);
+        const uint32_t auxs[2] = {r.b.x, r.b.y};
+        const uint32_t w0s[2] = {r.a.x, r.a.z}, w1s[2] = {r.a.y, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t aux = auxs[i], w0 = w0s[i], w1 = w1s[i];
+            const half2 dd = dupf(d * (float) (1 + 2 * (int) (aux >> 28)) * 0.25f);
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t bp = (l < 2 ? w0 : w1) >> (8 * (2 * (l & 1)));
+                const uint32_t sg = g_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                const uint32_t v1 = iq3_signed(g_iq3xxs_grid[bp & 0xFFu], sg);
+                const uint32_t v2 = iq3_signed(g_iq3xxs_grid[(bp >> 8) & 0xFFu], sg >> 4);
+                out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));
+            }
+        }
+    } else if constexpr (TY == T_IQ2_XXS) {
+        const float d = iq_h16(r.b.x);
+        const uint32_t ws[2] = {r.a.x, r.a.z}, auxs[2] = {r.a.y, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t aux = auxs[i], w0 = ws[i];
+            const half2 dd = dupf(d * (float) (1 + 2 * (int) (aux >> 28)) * 0.125f);
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t sg = g_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                const uint64_t gr = g_iq2xxs_grid[(w0 >> (8 * l)) & 0xFFu];
+                const uint32_t v1 = iq3_signed((uint32_t) gr, sg), v2 = iq3_signed((uint32_t) (gr >> 32), sg >> 4);
+                out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));
+            }
+        }
+    } else if constexpr (TY == T_IQ2_XS) {
+        const float d = iq_h16(r.b.x >> 16);
+        const uint32_t wv[2][2] = {{r.a.x, r.a.y}, {r.a.z, r.a.w}};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t sc = (r.b.x >> (8 * i)) & 0xFFu;
+            const float db[2] = {d * (float) (1 + 2 * (int) (sc & 15)) * 0.125f, d * (float) (1 + 2 * (int) (sc >> 4)) * 0.125f};
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t e = l < 2 ? ((wv[i][0] >> (16 * l)) & 0xFFFFu) : ((wv[i][1] >> (16 * (l - 2))) & 0xFFFFu);
+                const uint32_t sg = g_ksigns_iq2xs[e >> 9];
+                const uint64_t gr = g_iq2xs_grid[e & 511u];
+                const uint32_t v1 = iq3_signed((uint32_t) gr, sg), v2 = iq3_signed((uint32_t) (gr >> 32), sg >> 4);
+                const half2 dd = dupf(db[l >> 1]);
+                out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));
+            }
+        }
+    } else if constexpr (TY == T_IQ2_S) {
+        const float d = iq_h16(r.b.y);
+        const uint32_t iw[2] = {r.a.x, r.a.y}, sw[2] = {r.a.z, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t qh = (r.b.x >> (8 * i)) & 0xFFu, sc = (r.b.x >> (16 + 8 * i)) & 0xFFu;
+            const float db[2] = {d * (float) (1 + 2 * (int) (sc & 15)) * 0.125f, d * (float) (1 + 2 * (int) (sc >> 4)) * 0.125f};
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t idx = ((iw[i] >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+                const uint32_t sg = (sw[i] >> (8 * l)) & 0xFFu;
+                const uint64_t gr = g_iq2s_grid[idx];
+                const uint32_t v1 = iq3_signed((uint32_t) gr, sg), v2 = iq3_signed((uint32_t) (gr >> 32), sg >> 4);
+                const half2 dd = dupf(db[l >> 1]);
+                out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));
+            }
+        }
+    } else if constexpr (TY == T_IQ1_M) {
+        const float d = iq_h16(r.a.w >> 16);
+        const uint32_t scq = r.a.w & 0xFFFFu;
+        const uint32_t qsv[2] = {r.a.x, r.a.y};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t qsw = qsv[i], qhw = (r.a.z >> (16 * i)) & 0xFFFFu;
+            const uint32_t qh0 = qhw & 0xFFu, qh1 = qhw >> 8;
+            const int sh = 6 * i;
+            const float dl[2] = {d * (float) (2 * (int) ((scq >> sh) & 7u) + 1), d * (float) (2 * (int) ((scq >> (sh + 3)) & 7u) + 1)};
+            const uint32_t qs[4] = {qsw & 0xFFu, (qsw >> 8) & 0xFFu, (qsw >> 16) & 0xFFu, (qsw >> 24) & 0xFFu};
+            const uint32_t idx[4] = {qs[0] | ((qh0 << 8) & 0x700u), qs[1] | ((qh0 << 4) & 0x700u), qs[2] | ((qh1 << 8) & 0x700u),
+                                     qs[3] | ((qh1 << 4) & 0x700u)};
+            const bool neg[4] = {(qh0 & 0x08u) != 0, (qh0 & 0x80u) != 0, (qh1 & 0x08u) != 0, (qh1 & 0x80u) != 0};
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const half2 dd = dupf(dl[l >> 1]);
+                const float delta = neg[l] ? -0.125f : 0.125f;
+                const uint32_t gv = g_iq1s_grid_gpu[idx[l]];
+                auto hv = [&](int byte, bool high) {
+                    const int nib = (int) ((gv >> (8 * byte + (high ? 4 : 0))) & 15u);
+                    return __float2half_rn((float) (nib - 1) + delta);
+                };
+                auto hm = [&](__half a, __half b) { return h2u(__hmul2(__halves2half2(a, b), dd)); };
+                out[2 * i + lp] = make_uint4(hm(hv(0, false), hv(1, false)), hm(hv(2, false), hv(3, false)), hm(hv(0, true), hv(1, true)),
+                                             hm(hv(2, true), hv(3, true)));
+            }
+        }
+    } else {
+        static_assert(TY != TY, "iq_dec: unsupported IQ type");
     }
 }
 
@@ -151,7 +283,7 @@ template <int TY>
 __device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0, int h, Raw& r, const uint8_t* dq = nullptr) {
     const uint8_t* b = row + (size_t) (k0 >> 8) * KSB<TY>::B;
     const int j = (k0 >> 6) & 3;
-    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+    if constexpr (iq_type(TY)) {
         iq_load<TY>(b, j, r);
     } else if constexpr (TY == T_Q4_K) {
         r.c = __ldg((const uint4*) b);   // d, dmin, the 12 scale bytes
@@ -160,13 +292,15 @@ __device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0,
         r.c = __ldg((const uint4*) b);
         r.a = __ldg((const uint4*) (b + 48 + 32 * j + 16 * h));
         r.b = __ldg((const uint4*) (b + 16 + 16 * h));   // qh
-    } else {   // Q6_K: ql[l], ql[l + 32] and qh[l] of half n2 = j / 2, l = 16 h ..; runs m = 2 o, 2 o + 1 (o = j % 2)
+    } else if constexpr (q6t(TY)) {   // Q6_K: ql[l], ql[l + 32] and qh[l] of half n2 = j / 2, l = 16 h ..; runs m = 2 o, 2 o + 1 (o = j % 2)
         const int n2 = j >> 1, o = j & 1;
         r.a = __ldg((const uint4*) (b + 64 * n2 + 16 * h));
         r.b = __ldg((const uint4*) (b + 64 * n2 + 32 + 16 * h));
         r.c = __ldg((const uint4*) (b + 128 + 32 * n2 + 16 * h));
         const uint8_t* sc = b + 192 + 8 * n2;
         r.s = (uint32_t) __ldg((const unsigned short*) (TY == T_Q6_KX ? dq : b + 208)) | ((uint32_t) __ldg(sc + h + 4 * o) << 16) | ((uint32_t) __ldg(sc + h + 4 * o + 2) << 24);
+    } else {
+        static_assert(TY != TY, "kq_load: unsupported tensor type");
     }
 }
 // get_scale_min_k4 on the 12 scale bytes held in words c.y, c.z, c.w
@@ -186,7 +320,7 @@ __device__ __forceinline__ void kq_scale_min(const uint4& c, int jj, int& sc, in
 template <int TY>
 __device__ __forceinline__ void kq_dec(const Raw& r, int k0, int h, uint4* out) {
     const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
-    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+    if constexpr (iq_type(TY)) {
         iq_dec<TY>(r, (k0 >> 6) & 3, h, out);
     } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const int j = (k0 >> 6) & 3;
@@ -215,7 +349,7 @@ __device__ __forceinline__ void kq_dec(const Raw& r, int k0, int h, uint4* out) 
         out[1] = make_uint4(cv(lo[2], a0, b0, 0x4140u), cv(lo[2], a0, b0, 0x4342u), cv(lo[3], a0, b0, 0x4140u), cv(lo[3], a0, b0, 0x4342u));
         out[2] = make_uint4(cv(hi[0], a1, b1, 0x4140u), cv(hi[0], a1, b1, 0x4342u), cv(hi[1], a1, b1, 0x4140u), cv(hi[1], a1, b1, 0x4342u));
         out[3] = make_uint4(cv(hi[2], a1, b1, 0x4140u), cv(hi[2], a1, b1, 0x4342u), cv(hi[3], a1, b1, 0x4140u), cv(hi[3], a1, b1, 0x4342u));
-    } else {
+    } else if constexpr (q6t(TY)) {
         const int o4 = 4 * ((k0 >> 6) & 1);
         __half_raw dr;
         dr.x = (unsigned short) (r.s & 0xFFFFu);
@@ -234,6 +368,8 @@ __device__ __forceinline__ void kq_dec(const Raw& r, int k0, int h, uint4* out) 
         out[1] = make_uint4(cv(va[2], a0, 0x4140u), cv(va[2], a0, 0x4342u), cv(va[3], a0, 0x4140u), cv(va[3], a0, 0x4342u));
         out[2] = make_uint4(cv(vb[0], a1, 0x4140u), cv(vb[0], a1, 0x4342u), cv(vb[1], a1, 0x4140u), cv(vb[1], a1, 0x4342u));
         out[3] = make_uint4(cv(vb[2], a1, 0x4140u), cv(vb[2], a1, 0x4342u), cv(vb[3], a1, 0x4140u), cv(vb[3], a1, 0x4342u));
+    } else {
+        static_assert(TY != TY, "kq_dec: unsupported tensor type");
     }
 }
 
@@ -383,21 +519,160 @@ __device__ __forceinline__ void q8_dec32(const Raw& r, float* o) {
             o[16 + 4 * k + b] = (t32_byte(wb[k], b) - 128.f) * d1;
         }
 }
+// exact-f32 IQ decode for k_gemm32: the same values and order as iq_dec, but every product is f32 (no f16 rounding). The
+// low-bit experts (IQ3_S / IQ4_XS for UD-Q3_K_XL, the ISTA types) decode like the f32 dot helpers of q4e_iq.cuh.
+__device__ __forceinline__ void iq_w8(uint32_t v1, uint32_t v2, float s, float* o) {
+    const float4 a = iq_s8x4(v1), b = iq_s8x4(v2);
+    o[0] = a.x * s, o[1] = a.y * s, o[2] = a.z * s, o[3] = a.w * s;
+    o[4] = b.x * s, o[5] = b.y * s, o[6] = b.z * s, o[7] = b.w * s;
+}
+template <int TY>
+__device__ __forceinline__ void iq_dec32(const Raw& r, int j, int h, float* o) {
+    if constexpr (TY == T_IQ4_XS) {
+        const float d = iq_h16(r.c.x);
+        const uint32_t sh = r.c.x >> 16;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int ib = 2 * j + i;
+            const int ls = (int) (((r.c.y >> (8 * (ib >> 1) + 4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
+            const float dd = d * (float) (ls - 32);
+            const uint4 w = i ? r.b : r.a;
+            const uint32_t wa[4] = {w.x, w.y, w.z, w.w};
+            uint32_t v[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t lo, hi;
+                iq4_lut8(wa[k], lo, hi);
+                v[k] = h ? hi : lo;
+            }
+            iq_w8(v[0], v[1], dd, o + 16 * i);
+            iq_w8(v[2], v[3], dd, o + 16 * i + 8);
+        }
+    } else if constexpr (TY == T_IQ3_S) {
+        const float d = iq_h16(r.b.w);
+        const uint32_t scb = (r.b.z >> (8 * j)) & 0xFFu;
+        const uint32_t qhw = j < 2 ? r.b.x : r.b.y;
+        const uint32_t qsw[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float dd = d * (float) (1 + 2 * (int) ((scb >> (4 * i)) & 0xFu));
+            const uint32_t qh = (qhw >> (8 * (2 * (j & 1) + i))) & 0xFFu;
+            const uint32_t w = qsw[2 * i + h], sw = i ? r.c.y : r.c.x;
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t g1 = iq3_grid(((w >> (16 * lp)) & 0xFFu) | ((qh << (8 - 2 * l)) & 256u));
+                const uint32_t g2 = iq3_grid(((w >> (16 * lp + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u));
+                const uint32_t sb = (sw >> (8 * l)) & 0xFFu;
+                const uint32_t v1 = iq3_signed(g1, sb), v2 = iq3_signed(g2, sb >> 4);
+                iq_w8(v1, v2, dd, o + 8 * (2 * i + lp));
+            }
+        }
+    } else if constexpr (TY == T_IQ3_XXS) {
+        const float d = iq_h16(r.b.z);
+        const uint32_t auxs[2] = {r.b.x, r.b.y};
+        const uint32_t w0s[2] = {r.a.x, r.a.z}, w1s[2] = {r.a.y, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t aux = auxs[i], w0 = w0s[i], w1 = w1s[i];
+            const float dd = d * (float) (1 + 2 * (int) (aux >> 28)) * 0.25f;
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t bp = (l < 2 ? w0 : w1) >> (8 * (2 * (l & 1)));
+                const uint32_t sg = g_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                const uint32_t v1 = iq3_signed(g_iq3xxs_grid[bp & 0xFFu], sg);
+                const uint32_t v2 = iq3_signed(g_iq3xxs_grid[(bp >> 8) & 0xFFu], sg >> 4);
+                iq_w8(v1, v2, dd, o + 8 * (2 * i + lp));
+            }
+        }
+    } else if constexpr (TY == T_IQ2_XXS) {
+        const float d = iq_h16(r.b.x);
+        const uint32_t ws[2] = {r.a.x, r.a.z}, auxs[2] = {r.a.y, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t aux = auxs[i], w0 = ws[i];
+            const float dd = d * (float) (1 + 2 * (int) (aux >> 28)) * 0.125f;
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t sg = g_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                const uint64_t gr = g_iq2xxs_grid[(w0 >> (8 * l)) & 0xFFu];
+                const uint32_t v1 = iq3_signed((uint32_t) gr, sg), v2 = iq3_signed((uint32_t) (gr >> 32), sg >> 4);
+                iq_w8(v1, v2, dd, o + 8 * (2 * i + lp));
+            }
+        }
+    } else if constexpr (TY == T_IQ2_XS) {
+        const float d = iq_h16(r.b.x >> 16);
+        const uint32_t wv[2][2] = {{r.a.x, r.a.y}, {r.a.z, r.a.w}};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t sc = (r.b.x >> (8 * i)) & 0xFFu;
+            const float db[2] = {d * (float) (1 + 2 * (int) (sc & 15)) * 0.125f, d * (float) (1 + 2 * (int) (sc >> 4)) * 0.125f};
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t e = l < 2 ? ((wv[i][0] >> (16 * l)) & 0xFFFFu) : ((wv[i][1] >> (16 * (l - 2))) & 0xFFFFu);
+                const uint32_t sg = g_ksigns_iq2xs[e >> 9];
+                const uint64_t gr = g_iq2xs_grid[e & 511u];
+                const uint32_t v1 = iq3_signed((uint32_t) gr, sg), v2 = iq3_signed((uint32_t) (gr >> 32), sg >> 4);
+                iq_w8(v1, v2, db[l >> 1], o + 8 * (2 * i + lp));
+            }
+        }
+    } else if constexpr (TY == T_IQ2_S) {
+        const float d = iq_h16(r.b.y);
+        const uint32_t iw[2] = {r.a.x, r.a.y}, sw[2] = {r.a.z, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t qh = (r.b.x >> (8 * i)) & 0xFFu, sc = (r.b.x >> (16 + 8 * i)) & 0xFFu;
+            const float db[2] = {d * (float) (1 + 2 * (int) (sc & 15)) * 0.125f, d * (float) (1 + 2 * (int) (sc >> 4)) * 0.125f};
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t idx = ((iw[i] >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+                const uint32_t sg = (sw[i] >> (8 * l)) & 0xFFu;
+                const uint64_t gr = g_iq2s_grid[idx];
+                const uint32_t v1 = iq3_signed((uint32_t) gr, sg), v2 = iq3_signed((uint32_t) (gr >> 32), sg >> 4);
+                iq_w8(v1, v2, db[l >> 1], o + 8 * (2 * i + lp));
+            }
+        }
+    } else if constexpr (TY == T_IQ1_M) {
+        const float d = iq_h16(r.a.w >> 16);
+        const uint32_t scq = r.a.w & 0xFFFFu;
+        const uint32_t qsv[2] = {r.a.x, r.a.y};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t qsw = qsv[i], qhw = (r.a.z >> (16 * i)) & 0xFFFFu;
+            const uint32_t qh0 = qhw & 0xFFu, qh1 = qhw >> 8;
+            const int sh = 6 * i;
+            const float dl[2] = {d * (float) (2 * (int) ((scq >> sh) & 7u) + 1), d * (float) (2 * (int) ((scq >> (sh + 3)) & 7u) + 1)};
+            const uint32_t qs[4] = {qsw & 0xFFu, (qsw >> 8) & 0xFFu, (qsw >> 16) & 0xFFu, (qsw >> 24) & 0xFFu};
+            const uint32_t idx[4] = {qs[0] | ((qh0 << 8) & 0x700u), qs[1] | ((qh0 << 4) & 0x700u), qs[2] | ((qh1 << 8) & 0x700u),
+                                     qs[3] | ((qh1 << 4) & 0x700u)};
+            const bool neg[4] = {(qh0 & 0x08u) != 0, (qh0 & 0x80u) != 0, (qh1 & 0x08u) != 0, (qh1 & 0x80u) != 0};
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const float delta = neg[l] ? -0.125f : 0.125f, scale = dl[l >> 1];
+                const uint32_t gv = g_iq1s_grid_gpu[idx[l]];
+                float* oo = o + 8 * (2 * i + lp);
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const int lo = (int) ((gv >> (8 * b)) & 15u), hi = (int) ((gv >> (8 * b + 4)) & 15u);
+                    oo[b] = ((float) (lo - 1) + delta) * scale;
+                    oo[4 + b] = ((float) (hi - 1) + delta) * scale;
+                }
+            }
+        }
+    } else {
+        static_assert(TY != TY, "iq_dec32: unsupported IQ type");
+    }
+}
 template <int TY>
 __device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float* o) {
     const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
-    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // the f16 units as floats (exact)
-        uint4 u[4];
-        iq_dec<TY>(r, (k0 >> 6) & 3, h, u);
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const uint32_t uw[4] = {u[q].x, u[q].y, u[q].z, u[q].w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const float2 f = __half22float2(u2h(uw[k]));
-                o[8 * q + 2 * k] = f.x, o[8 * q + 2 * k + 1] = f.y;
-            }
-        }
+    if constexpr (iq_type(TY)) {   // exact f32 IQ decode (no f16 rounding)
+        iq_dec32<TY>(r, (k0 >> 6) & 3, h, o);
     } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const int j = (k0 >> 6) & 3;
         int sc0, m0, sc1, m1;
@@ -419,7 +694,7 @@ __device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float* o) 
                 o[16 + 4 * k + b] = fmaf(t32_byte(hi, b), a1, b1);
             }
         }
-    } else {   // Q6_K (224-byte blocks: kq_load)
+    } else if constexpr (q6t(TY)) {   // Q6_K (224-byte blocks: kq_load)
         const int o4 = 4 * ((k0 >> 6) & 1);
         const float d = t32_h(r.s);
         const float a0 = d * (float) (int8_t) ((r.s >> 16) & 0xFFu), a1 = d * (float) (int8_t) (r.s >> 24);
@@ -434,6 +709,8 @@ __device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float* o) 
                 o[16 + 4 * k + b] = (t32_byte(vb, b) - 32.f) * a1;
             }
         }
+    } else {
+        static_assert(TY != TY, "kq_dec32: unsupported tensor type");
     }
 }
 
@@ -1068,6 +1345,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
     __shared__ float qs[32 * 260];
     __shared__ float kv[32 * 68];
     __shared__ float ps[32 * 33];
+    static_assert(sizeof(qs) + sizeof(kv) + sizeof(ps) <= 48 * 1024, "k_pf_attn: more than 48 KB of shared memory");
     const int tq0 = blockIdx.x * 4, tid = threadIdx.x, qr = tid >> 3, kq = tid & 7;
     const int tok = tq0 + (qr >> 3), hd = qr & 7;
     for (int e = tid; e < 32 * 64; e += 256) {   // the 32 rows' q, float4 a thread
@@ -1086,7 +1364,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
             __syncthreads();
             for (int e = tid; e < 32 * 16; e += 256) {
                 const int r = e >> 4, c4 = e & 15;
-                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldh4m(kv_at(K, kt.Kh, kt.bt, k0 + r) + dc + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? kv_ld4(kv_at(K, kt.Kh, kt.bt, k0 + r), (dc >> 2) + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
             }
             __syncthreads();
             const float* qrow = qs + qr * 260 + dc;
@@ -1132,7 +1410,7 @@ __global__ void __launch_bounds__(256) k_pf_attn(const float* __restrict__ qkv, 
             __syncthreads();
             for (int e = tid; e < 32 * 16; e += 256) {
                 const int r = e >> 4, c4 = e & 15;
-                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? ldh4m(kv_at(V, kt.Vh, kt.bt, k0 + r) + 64 * c + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                *(float4*) (kv + r * 68 + 4 * c4) = k0 + r < nk ? kv_ld4(kv_at(V, kt.Vh, kt.bt, k0 + r), 16 * c + c4) : make_float4(0.f, 0.f, 0.f, 0.f);
             }
             __syncthreads();
             const int kmax = min(32, nk - k0);
@@ -1414,17 +1692,14 @@ __global__ void __launch_bounds__(1024) k_seg_list(const unsigned* __restrict__ 
 __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ Kh, const __half* __restrict__ Vh, const int* __restrict__ list,
                                                     const int* __restrict__ cnt, __half* __restrict__ Ks, __half* __restrict__ Vs) {
     const int n = cnt[0], lane = threadIdx.x & 31;
+    const int n4 = 4 * kv_row_u4();   // a block of 4 positions (rows of 16-byte units)
     for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
         const size_t b = list[i];
-        const uint4* kh = (const uint4*) (Kh + b * 4 * 256);
-        const uint4* vh = (const uint4*) (Vh + b * 4 * 256);
-        uint4 a[4], c[4];
-#pragma unroll
-        for (int u = 0; u < 4; ++u) a[u] = kh[lane + 32 * u], c[u] = vh[lane + 32 * u];
-        uint4* kd = (uint4*) (Ks + (size_t) i * 4 * 256);
-        uint4* vd = (uint4*) (Vs + (size_t) i * 4 * 256);
-#pragma unroll
-        for (int u = 0; u < 4; ++u) kd[lane + 32 * u] = a[u], vd[lane + 32 * u] = c[u];
+        const uint4* kh = (const uint4*) kv_row(Kh, b * 4);
+        const uint4* vh = (const uint4*) kv_row(Vh, b * 4);
+        uint4* kd = (uint4*) kv_row(Ks, (size_t) i * 4);
+        uint4* vd = (uint4*) kv_row(Vs, (size_t) i * 4);
+        for (int u = lane; u < n4; u += 32) kd[u] = kh[u], vd[u] = vh[u];
     }
 }
 // VH (5 Dec): the V tile staged as f16 (its values are f16 already: the same products) in the partial scores' place, 25 KB of
@@ -1436,6 +1711,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
                                                 const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
                                                 const int* __restrict__ smap = nullptr) {
     const int t = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    Q4E_CHECK(!(VH && c_kv8), "q4e chk: k_pf_qsa<true> with int8 K/V (f16 staging would round the dequantized values)\n");
     const int n = pln[t], G = gridDim.x, g = blockIdx.x;
     const int* plist = pl + (size_t) t * plstride;
     float* pp = part + ((size_t) t * G + g) * 8 * 258;
@@ -1443,6 +1719,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
     __shared__ __align__(16) float sb[VH ? 32 * 128 : 32 * 256];   // the 8 slices' partial scores [slice][head][33], then the V tile
     __shared__ __align__(16) float es[32][8];      // [position][head]
     __shared__ float fos[8];
+    static_assert(sizeof(qs) + sizeof(sb) + sizeof(es) + sizeof(fos) <= 48 * 1024, "k_pf_qsa: more than 48 KB of shared memory");
     float (*ps)[8][33] = (float (*)[8][33]) sb;
     float (*vs)[256] = (float (*)[256]) sb;        // VH: __half [32][256]
     __half (*vsh)[256] = (__half (*)[256]) sb;
@@ -1475,14 +1752,14 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsa(const float* __restr
         float4 kr[8], vr[8];
         Q4E_ASSERT(!Ks || (pos >= s * QSA_SEG && pos < (s + 1) * QSA_SEG), "q4e chk: k_pf_qsa token %d entry %d of %d position %d segment %d\n",
                    t, j0 + lane, n, pos, s);
-        const __half* kp = (Ks ? Ks + seg_row(smap, pos, s) * 256 : kv_at(K, kt.Kh, kt.bt, pos)) + 32 * w;
+        const uint8_t* krow = Ks ? kv_row(Ks, seg_row(smap, pos, s)) : kv_at(K, kt.Kh, kt.bt, pos);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) kr[i] = ldh4m(kp + 4 * i);
+        for (int i = 0; i < 8; ++i) kr[i] = kv_ld4(krow, 8 * w + i);
 #pragma unroll
         for (int u = 0; u < 8; ++u) {   // the V tile, as k_w_attn3 loads it
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             const int p = j < jn ? plist[j0 + j] : s * QSA_SEG;
-            vr[u] = ldh4m((Vs ? Vs + seg_row(smap, p, s) * 256 : kv_at(V, kt.Vh, kt.bt, p)) + 4 * d4);
+            vr[u] = kv_ld4(Vs ? kv_row(Vs, seg_row(smap, p, s)) : kv_at(V, kt.Vh, kt.bt, p), d4);
         }
         float sp[8];
 #pragma unroll
@@ -1552,6 +1829,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
                                                  const __half* __restrict__ Ks = nullptr, const __half* __restrict__ Vs = nullptr,
                                                  const int* __restrict__ smap = nullptr) {
     const int t = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    Q4E_CHECK(!(VH && c_kv8), "q4e chk: k_pf_qsap<true> with int8 K/V (f16 staging would round the dequantized values)\n");
     const int n = pln[t], G = gridDim.x, g = blockIdx.x;
     const int* plist = pl + (size_t) t * plstride;
     float* pp = part + ((size_t) t * G + g) * 8 * 258;
@@ -1559,6 +1837,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
     __shared__ __align__(16) float sb[VH ? 32 * 128 : 32 * 256];
     __shared__ __align__(16) float es[32][8];
     __shared__ float fos[8];
+    static_assert(sizeof(qs) + sizeof(sb) + sizeof(es) + sizeof(fos) <= 48 * 1024, "k_pf_qsap: more than 48 KB of shared memory");
     float (*ps)[8][33] = (float (*)[8][33]) sb;
     float (*vs)[256] = (float (*)[256]) sb;
     __half (*vsh)[256] = (__half (*)[256]) sb;
@@ -1602,14 +1881,14 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
     int cj0 = 0, cjn = 0, cs = 0, nj0 = 0, njn = 0, ns = 0;
     auto fetch = [&](int j0, int jn, int sg, uint2* kr, uint2* vr) {
         const int pos = lane < jn ? plist[j0 + lane] : sg * QSA_SEG;
-        const __half* kp = (Ks ? Ks + seg_row(smap, pos, sg) * 256 : kv_at(K, kt.Kh, kt.bt, pos)) + 32 * w;
+        const uint8_t* krow = Ks ? kv_row(Ks, seg_row(smap, pos, sg)) : kv_at(K, kt.Kh, kt.bt, pos);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) kr[i] = *(const uint2*) (kp + 4 * i);
+        for (int i = 0; i < 8; ++i) kr[i] = kv_ld4p<false>(krow, 8 * w + i);
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             const int p = j < jn ? plist[j0 + j] : sg * QSA_SEG;
-            vr[u] = *(const uint2*) ((Vs ? Vs + seg_row(smap, p, sg) * 256 : kv_at(V, kt.Vh, kt.bt, p)) + 4 * d4);
+            vr[u] = kv_ld4p<false>(Vs ? kv_row(Vs, seg_row(smap, p, sg)) : kv_at(V, kt.Vh, kt.bt, p), d4);
         }
     };
     bool have = settle();
@@ -1630,7 +1909,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
         for (int h = 0; h < 8; ++h) sp[h] = 0.f;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float4 k4 = h4f(kc[i]);
+            const float4 k4 = kv_up(kc[i]);
 #pragma unroll
             for (int h = 0; h < 8; ++h) {
                 const float4 q4 = *(const float4*) &qs[h][32 * w + 4 * i];
@@ -1667,7 +1946,7 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
         for (int u = 0; u < 8; ++u) {
             const int e = threadIdx.x + 256 * u, j = e >> 6, d4 = e & 63;
             if (VH) *(uint2*) &vsh[j][4 * d4] = vc[u];
-            else *(float4*) &vs[j][4 * d4] = h4f(vc[u]);
+            else *(float4*) &vs[j][4 * d4] = kv_up(vc[u]);
         }
         __syncthreads();
         const float4 f0 = *(const float4*) &fos[0], f1 = *(const float4*) &fos[4];
@@ -1938,10 +2217,11 @@ __global__ void k_pf_popc(const unsigned* __restrict__ bits, int n, unsigned lon
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) c += __popc(bits[i]);
     atomicAdd(out, c);
 }
-// k_pf_qsa with the V tile in f16 unless Q4E_PF_QSAH=0 (the same sums)
+// k_pf_qsa with the V tile in f16 unless Q4E_PF_QSAH=0 (the same sums: f16 K/V rows are f16 already, but int8 K/V's dequantized
+// values are f32 and rounding them to f16 in staging would change the sums, so int8 K/V always stages V as f32 (VH=false):
+// the same products as prompt dense attention, k_pf_attn)
 inline bool qsa_vh() {
-    static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSAH"); return !(e && std::string(e) == "0"); }();
-    return v;
+    return env_on("Q4E_PF_QSAH") && !kv_int8();
 }
 inline bool qsa_pf() {   // k_pf_qsap unless Q4E_PF_QSAP=0 (8 Dec: the same bits; 36k read 19.40 -> 19.00 s, 137k 76.5 -> 75.1 s)
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSAP"); return !(e && std::string(e) == "0"); }();

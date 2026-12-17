@@ -1681,8 +1681,9 @@ none of them was measured on another machine.
 - **P100 SXM2:** the same chip and should run; NVLink is not used. Not tried.
 - **Volta and newer cards** (sm_70 and up): the P100 kernels are used only below sm_70, so a build for those cards is
   Strata v0.2.10's split engine with a profile tuned for 16 GB P100s, older than current Strata. Use Strata there.
-- **Other Pascal cards** (P40, GTX 10x0, sm_61): not supported. The engine refuses an architecture it was not built for,
-  and its kernels are built on FP16 arithmetic, which those chips run at a small fraction of the P100's rate.
+- **Other Pascal cards** (P40, GTX 10x0, sm_61): not supported by the P100 engines. They refuse an architecture they
+  were not built for, and their kernels are built on FP16 arithmetic, which those chips run at a small fraction of the
+  P100's rate. **q4e** has a separate `ARCH=sm_61` build for Titan Xp and two GTX 1080 Ti: [Q4E.md](Q4E.md).
 - **More than two P100** (measured on a user's machine): the engine runs on two of them; pick two from different CPUs,
   or at least behind different PCIe switches. Two cards behind one switch share its link to memory, and the engine
   copies to both at once. A user's machine has four P100, two behind each CPU's switch (2x Xeon E5-2680).

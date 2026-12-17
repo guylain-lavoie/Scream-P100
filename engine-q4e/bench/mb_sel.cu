@@ -1,6 +1,7 @@
 // mb_sel.cu: q4e's microbenchmark of QSA's selection in a window (7 Dec 2026), on card 0, 200 launches in a CUDA graph: the
-// one-block k_idx_sel (the reference), k_idx_selr and k_idx_selq (16, 32, 48 blocks a thread), and the deep paths k_sel_bound + k_sel_fin and k_sel_hist + k_sel_cand +
-// k_sel_fin, each with k_sel_fin's sort (as by default) and its bitmap (BM, Q4E_ON=selfast). At 36k, 137k and 529k positions,
+// one-block k_idx_sel (the reference), k_idx_selr and k_idx_selq (16, 32, 48 blocks a thread), the deep paths k_sel_bound + k_sel_fin and k_sel_hist + k_sel_cand +
+// k_sel_fin, each with k_sel_fin's sort (as by default) and its bitmap (BM, Q4E_ON=selfast), and k_sel_fused (16 Dec, the bound and bitmap paths in one kernel).
+// At 36k, 137k and 529k positions,
 // T = 1, 2, 4, over the scores of random keys (k_idx_score_p, which also writes the group maxima) and of keys in {-1, 0, 1}
 // (many equal scores: the ties' rule). Checks that every path writes the reference's lists.
 // Build: nvcc -O3 -std=c++17 -arch=sm_60 -I../src -o mb_sel mb_sel.cu
@@ -128,6 +129,11 @@ int main() {
                                      {"hist + cand + fin", [&](int i) { hst(i, false); }},
                                      {"hist + cand + fin BM", [&](int i) { hst(i, true); }}};
                 const int nvx = (r0 + T) / 4;
+                const int fnw = (nvx + 31) >> 5;
+                if ((size_t) fnw * 4 + 35584 <= 49152)
+                    ps.insert(ps.begin() + 3, P{"fused BM", [&](int i) {
+                                                   k_sel_fused<true><<<T, 1024, (size_t) fnw * 4, st>>>(sc, SCS, sb.gm, GMS, ppos, pl[i], pln[i], pT, sb);
+                                               }});
                 if (nvx <= 1024 * 48) ps.insert(ps.begin() + 1, P{"k_idx_selq<48>", selq48});
                 if (sr) ps.insert(ps.begin() + 1, P{"k_idx_selq<32>", selq32});
                 if (nvx <= 1024 * 16) ps.insert(ps.begin() + 1, P{"k_idx_selq<16>", selq16});

@@ -22,21 +22,23 @@ B=$HERE/build
 mkdir -p "$B"
 # ARCH=sm_61: Titan Xp and other GP102 cards (Q4E_TITAN: docs/Q4E.md, "Titan Xp"); Q4E_NVFLAGS: more nvcc flags
 TITAN=(); [ "${ARCH:-sm_60}" = sm_61 ] && TITAN=(-DQ4E_TITAN)
-NV=("$NVCC" -O3 -std=c++17 -arch=${ARCH:-sm_60} -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}" ${Q4E_NVFLAGS:-})
+NV=("$NVCC" -O3 -std=c++17 -arch=${ARCH:-sm_60} -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}")
+# Q4E_NVFLAGS are CUDA-side flags (e.g. glibc 2.41 feature-macro workarounds): keep them off the plain host files
+NVC=("${NV[@]}" ${Q4E_NVFLAGS:-})
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &
 P1=$!
 "${NV[@]}" -c -o "$B/q4e_serve.o" "$HERE/src/q4e_serve.cpp" &
 P2=$!
 say "compiling src/q4e.cu (6-10 minutes)"
-nice -n 5 "${NV[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
+nice -n 5 "${NVC[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
 wait "$P1" || die "src/gguf_min.cpp did not compile"
 wait "$P2" || die "src/q4e_serve.cpp did not compile"
-"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o"
+"${NVC[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o"
 say "done: $B/q4e"
 
 if [ "${BENCH:-0}" = 1 ]; then
   say "compiling bench/pf_bench.cu (the chunked read against the windows; MAXPOS 40960 for its 36k read)"
-  nice -n 5 "${NV[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o"
+  nice -n 5 "${NVC[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o"
   say "done: $B/pf_bench"
 fi

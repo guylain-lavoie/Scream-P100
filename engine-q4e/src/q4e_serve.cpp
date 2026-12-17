@@ -29,6 +29,8 @@ constexpr int TOPK_N = 64;      // a sampled token's candidates, as Strata's sam
 constexpr int PEN_CAP = 4096;   // penalty_last_n at most
 constexpr int LOOKUP_SCAN = 1 << 16;   // prompt lookup looks this far back (a scan of 768k tokens a window costs ~10 ms)
 constexpr double PP_EVERY_MS = 200;    // PP lines at most this often (the last chunk's always)
+// --max-context's bound: q4e.cu's CTX_MAX (16M positions), well below INT_MAX so rounding and byte sizes stay in range
+constexpr long long MAX_CTX_ARG = 1LL << 24;
 
 bool whole(const std::string& v, long long& out) {
     if (v.empty()) return false;
@@ -36,6 +38,16 @@ bool whole(const std::string& v, long long& out) {
     errno = 0;
     out = std::strtoll(v.c_str(), &end, 10);
     return errno == 0 && end && *end == 0;
+}
+
+int env_int_checked(const char* name, int def, int lo, int hi) {
+    const char* v = std::getenv(name);
+    if (!v) return def;
+    long long x = 0;
+    if (!whole(v, x) || x < lo || x > hi)
+        throw std::runtime_error(std::string("q4e: ") + name + ": not an integer in " + std::to_string(lo) + " .. " + std::to_string(hi) +
+                                 ": " + v);
+    return (int) x;
 }
 
 int field_int(const std::string& key, const std::string& v) {
@@ -120,6 +132,38 @@ void attach_images(GenRequest& r, const std::string& path, const std::vector<uin
     if (r.ids.back() >= IMAGE_TOK) throw std::runtime_error("GENI: the prompt cannot end in an image");
 }
 
+// pictures a request carries must fit its slot's context and have one row per grid cell (q4e.cu's set_slot_images checks the
+// same before touching the engine; checking here refuses a malformed request before any state changes)
+bool check_images(const GenRequest& r, int width, int cap, std::string& why) {
+    long long end = 0, rows = 0;
+    for (size_t k = 0; k < r.images.size(); ++k) {
+        const Image& im = r.images[k];
+        if (im.nx < 1 || im.ny < 1 || im.n < 1 || (long long) im.nx * im.ny != im.n) {
+            why = "image " + std::to_string(k + 1) + "'s cells are not its grid";
+            return false;
+        }
+        if (im.cell < end || (long long) im.cell + im.n > cap) {
+            why = "image " + std::to_string(k + 1) + " is out of order or past the slot's context";
+            return false;
+        }
+        end = (long long) im.cell + im.n;
+        rows += (long long) im.n * width;
+    }
+    if (rows > (long long) r.img_rows.size()) {
+        why = "image rows are missing";
+        return false;
+    }
+    return true;
+}
+
+// image validation errors from the engine's set_slot_images are plain runtime_error (no "refused:" prefix), but they are the
+// request's fault, not a broken engine: the serving loop maps them to a per-slot ERR instead of exiting
+bool image_error(const std::string& w) {
+    return w.find("images need --vision") != std::string::npos || w.find("an image's cells are not its grid") != std::string::npos ||
+           w.find("images out of order or past the slot's context") != std::string::npos ||
+           w.find("images are not supported by this engine") != std::string::npos;
+}
+
 std::vector<std::string> split_commas(const std::string& s) {
     std::vector<std::string> out(1);
     for (char ch : s) {
@@ -158,11 +202,12 @@ std::vector<std::pair<int, float>> parse_bias(const std::string& v, int vocab) {
 void check_sampling(const Sampling& s) {
     auto bad = [](const std::string& what) { throw std::runtime_error("GEN: sampling: " + what); };
     if (!std::isfinite(s.temperature) || s.temperature < 0.f) bad("temperature must be a finite number >= 0");
-    if (s.temperature == 0.f) return;   // greedy: the rest is not used
+    // validated even for greedy requests (temperature 0), so a malformed parameter is refused rather than ignored
     if (!(s.top_p > 0.f && s.top_p <= 1.f)) bad("top_p must be in (0, 1]");
     if (!(s.min_p >= 0.f && s.min_p <= 1.f)) bad("min_p must be in [0, 1]");
     if (s.top_k < 0) bad("top_k must be >= 0");
     if (!(std::isfinite(s.pen_repeat) && s.pen_repeat > 0.f)) bad("penalty_repeat must be a finite number > 0");
+    if (!std::isfinite(s.pen_freq) || !std::isfinite(s.pen_present)) bad("penalties must be finite numbers");
     if (s.pen_last_n < 0 || s.pen_last_n > PEN_CAP) bad("penalty_last_n must be 0.." + std::to_string(PEN_CAP));
 }
 
@@ -201,6 +246,8 @@ private:
     }
     // the TOPK_N highest logits, descending, the lower id first on ties
     void top() {
+        // the comparator gives the descending sort order (higher logit first, lower id on ties); the heap's front is the
+        // worst candidate kept (lowest logit, higher id on ties)
         auto worse = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
             return a.first > b.first || (a.first == b.first && a.second < b.second);
         };
@@ -210,7 +257,7 @@ private:
             if ((int) cand_.size() < TOPK_N) {
                 cand_.emplace_back(v, i);
                 std::push_heap(cand_.begin(), cand_.end(), worse);
-            } else if (v > cand_.front().first) {
+            } else if (v > cand_.front().first || (v == cand_.front().first && i < cand_.front().second)) {
                 std::pop_heap(cand_.begin(), cand_.end(), worse);
                 cand_.back() = {v, i};
                 std::push_heap(cand_.begin(), cand_.end(), worse);
@@ -394,20 +441,42 @@ ServeArgs parse_serve_args(int argc, char** argv) {
         };
         if (k == "--serve") continue;
         else if (k == "--native" || k == "--model") a.model = val();
-        else if (k == "--max-context") a.max_ctx = num(val());
+        else if (k == "--max-context") {
+            const std::string v = val();
+            long long x = 0;
+            if (!whole(v, x) || x < 16 || x > MAX_CTX_ARG)
+                throw std::runtime_error("--max-context " + v + ": not a context size in 16 .. " + std::to_string(MAX_CTX_ARG));
+            a.max_ctx = (int) x;
+        }
         else if (k == "--spec") a.spec = num(val());
         else if (k == "--lookup") a.lookup = num(val());
         else if (k == "--mtp") a.mtp = val();
+        else if (k == "--pack") a.pack = val();
+        else if (k == "--native-dense-gguf") {
+            val();   // Strata's dense GGUF fallback: the trunk given by --native serves it
+            say_once("--native-dense-gguf", "--native-dense-gguf is ignored: the trunk given by --native serves the dense GGUF too");
+        }
+        else if (k == "--ple-gguf") {
+            const std::string v = val();
+            if (const char* old = std::getenv("Q4E_EXTRA_GGUF")) {
+                if (v != old) throw std::runtime_error("--ple-gguf " + v + " conflicts with Q4E_EXTRA_GGUF=" + old);
+            } else if (setenv("Q4E_EXTRA_GGUF", v.c_str(), 1) != 0) {
+                throw std::runtime_error("--ple-gguf: cannot set Q4E_EXTRA_GGUF");
+            }
+        }
         else if (k == "--draft-vocab") a.draft_vocab = val();
         else if (k == "--conversation-cache-mib") a.cache_mib = num(val());
         else if (k == "--batch") a.batch = num(val());
         else if (k == "--vision") a.vision = true;
-        else if (k == "--layer-split") val();   // Strata's layer split: q4e splits every layer across the cards
+        else if (k == "--layer-split") {   // Strata's layer split: q4e splits every layer across the cards
+            const std::string v = val();
+            if (v != "auto") throw std::runtime_error("--layer-split " + v + ": q4e always splits every layer across the cards (use auto)");
+            say_once("--layer-split", "--layer-split auto: q4e always splits every layer across the cards");
+        }
         else throw std::runtime_error("unknown argument " + k);
     }
     if (a.model.empty()) throw std::runtime_error("--native MODEL.gguf is required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch " + std::to_string(a.batch) + ": 1 .. " + std::to_string(MAX_SLOTS));
-    if (a.max_ctx < 16) throw std::runtime_error("--max-context must be 16 or more");
     return a;
 }
 
@@ -502,8 +571,7 @@ std::vector<int> lookup_drafts(const std::vector<int>& ctx, int k, int nmin, int
 DraftHook default_drafts(ServeEngine& e, const ServeArgs& a) {
     const int K = a.lookup, KM = a.spec;
     if ((K <= 0 && KM <= 0) || e.max_window() < 2) return nullptr;
-    const char* mv = std::getenv("Q4E_LOOKUP_MIN");
-    const int nmin_mtp = mv ? std::atoi(mv) : 6;
+    const int nmin_mtp = env_int_checked("Q4E_LOOKUP_MIN", 6, 0, 1 << 20);
     return [&e, K, KM, nmin_mtp](const std::vector<int>& ctx, int room) {
         int m = 0;
         std::vector<int> d = K > 0 ? lookup_drafts(ctx, std::min(K, room), 3, 16, &m) : std::vector<int>{};
@@ -608,6 +676,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         L.ver += L.lap();
         // a: the drafts accepted (each where the request's own pick equals it), nxt: the token after them
         int a = 0, nxt = -1;
+        bool drop_draft = false;   // sampled pick != the kept row's greedy token
         if (!full) {
             while (a < (int) d.size() && next[(size_t) a] == d[(size_t) a]) ++a;
             nxt = next[(size_t) a];
@@ -620,6 +689,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
                     continue;
                 }
                 nxt = t;
+                drop_draft = nxt != next[(size_t) a];
                 break;
             }
         }
@@ -630,6 +700,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         if (ends >= 0) a = ends + 1;
         L.acc += L.lap();
         e.commit(a);
+        if (drop_draft) e.drop_draft();
         L.com += L.lap();
         ++L.n;
         ++st.rounds;
@@ -654,12 +725,19 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     Output o{out, {}};
     auto inp = std::make_shared<Input>();   // the reader may outlive serve() (it waits on stdin)
     std::thread([inp, &in] { inp->run(in); }).detach();
-    const DraftHook drafts = default_drafts(e, a);
+    // drafts never exceed a window's room (max_window() - 1); clamp before the policy, the loop and the INFO line so all
+    // report and use the same values
+    const int wroom = std::max(0, e.max_window() - 1);
+    const int spec = std::max(0, std::min(a.spec, wroom));
+    const int lookup = std::max(0, std::min(a.lookup, wroom));
+    ServeArgs ac = a;
+    ac.spec = spec, ac.lookup = lookup;
+    const DraftHook drafts = default_drafts(e, ac);
     const int nbatch = e.batch_slots();
     // drafts in the batch slots' windows (Q4E_BATCH_DRAFTS=0: one token a slot, as before 6 Dec)
-    const bool bdrafts = nbatch > 1 && e.batch_drafts() && (a.spec > 0 || a.lookup > 0) &&
+    const bool bdrafts = nbatch > 1 && e.batch_drafts() && (spec > 0 || lookup > 0) &&
                          [] { const char* v = std::getenv("Q4E_BATCH_DRAFTS"); return !(v && std::string(v) == "0"); }();
-    o.say("INFO engine=q4e version=0.1 spec=" + std::to_string(a.spec) + " lookup=" + std::to_string(a.lookup) +
+    o.say("INFO engine=q4e version=0.1 spec=" + std::to_string(spec) + " lookup=" + std::to_string(lookup) +
           " conversation_cache_mib=" + std::to_string(e.conversation_cache_mib()) + " logit_bias=1" + (nbatch > 1 ? " batch_slots=" + std::to_string(nbatch) : "") +
           (e.info().empty() ? "" : " " + e.info()));
     // ---- batch slots: BGEN reads a prompt into a slot, answers its first token (T, DONE, BADM <slot> 1 when it goes on); the
@@ -702,6 +780,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     };
     auto finish_slot = [&](int i, Finish f) {
         BSlot& x = bs[(size_t) i];
+        const bool from_logits = x.pk != nullptr;
         char buf[160];
         std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, x.produced, finish_name(f), ms_since(x.t0), x.accepted, x.offered,
                       x.rounds);
@@ -710,7 +789,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         x.pk.reset();
         e.batch_end(i);
         std::fprintf(stderr, "q4e serve: slot %d done: %d tokens in %.0f ms (%s), %d windows, drafts %ld of %ld%s\n", i, x.produced, ms_since(x.t0),
-                     finish_name(f), x.rounds, x.accepted, x.offered, x.pk ? ", from the logits" : "");
+                     finish_name(f), x.rounds, x.accepted, x.offered, from_logits ? ", from the logits" : "");
     };
     // a full engine slot (10 Dec): the engine moves the conversation to a larger one (e.batch_grow), else it is held until one is
     // free (Q4E_SLOT_FULL=end: its reply ends there, "length", as before)
@@ -746,7 +825,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     static const double chain_ms = [] { const char* v = std::getenv("Q4E_BATCH_CHAIN_MS"); return v ? std::atof(v) : 1.5; }();
     static const bool sampled_drafts = [] { const char* v = std::getenv("Q4E_BATCH_DRAFTS_SAMPLED"); return !(v && std::string(v) == "0"); }() &&
                                        e.batch_drafts_sampled();
-    static const int lk_min = [] { const char* v = std::getenv("Q4E_LOOKUP_MIN"); return v ? std::atoi(v) : 6; }();
+    static const int lk_min = env_int_checked("Q4E_LOOKUP_MIN", 6, 0, 1 << 20);
     static const bool bprof = [] { const char* v = std::getenv("Q4E_BATCH_PROF"); return v && std::string(v) == "1"; }();
     long bwin = 0;   // the batched windows (each 16th explores: a draft past the plan, the draft layer)
     auto chance = [](const BSlot& x, int s, int j) {   // the chance that draft j of source s stands, given drafts 0 .. j - 1 did
@@ -754,18 +833,21 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         return (x.stood[s][j] + prior * w) / (x.tried[s][j] + w);
     };
     auto decode_drafts = [&](const std::vector<int>& lanes) {
-        const int n = (int) lanes.size(), W = std::min(e.max_window(), 16);
+        const int n = (int) lanes.size();
+        // snapshots a draft window keeps: a row per draft but each slot's last; Q4E_SNAP_T bounds them (max_window() - 1)
+        const int D = std::max(0, std::min(e.max_window(), 16) - 1);
+        const int W = std::min(16, n + D);
         std::vector<std::vector<int>> lk((size_t) n), md;
         std::vector<int> src((size_t) n, -1), avail((size_t) n, 0), cur((size_t) n);
         for (int i = 0; i < n; ++i) {
             BSlot& x = bs[(size_t) lanes[(size_t) i]];
             cur[(size_t) i] = x.cur;
-            const int room = std::min({W - 1, x.r.max_new - x.produced - 1, e.batch_room(lanes[(size_t) i]) - 2});
+            const int room = std::min({D, x.r.max_new - x.produced - 1, e.batch_room(lanes[(size_t) i]) - 2});
             if ((x.pk && !sampled_drafts) || room <= 0) continue;
             int m = 0;
-            if (a.lookup > 0) lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, a.lookup), 3, 16, &m);
-            if (!lk[(size_t) i].empty() && (m >= lk_min || a.spec <= 0)) src[(size_t) i] = 1, avail[(size_t) i] = (int) lk[(size_t) i].size();
-            else if (a.spec > 0) src[(size_t) i] = 0, avail[(size_t) i] = std::min(room, a.spec);
+            if (lookup > 0) lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, lookup), 3, 16, &m);
+            if (!lk[(size_t) i].empty() && (m >= lk_min || spec <= 0)) src[(size_t) i] = 1, avail[(size_t) i] = (int) lk[(size_t) i].size();
+            else if (spec > 0) src[(size_t) i] = 0, avail[(size_t) i] = std::min(room, spec);
         }
         // the plan: from no drafts, the next draft with the best chance while the expected tokens a ms rise. Twice: with the draft
         // layer (its drafts, and the layer after the window, so the next window has its first ones) and without it (prompt lookup's
@@ -780,7 +862,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             int T = 0, steps = 0;   // rows, the chain steps the draft layer needs
             double tok = 0, ms = 0;
         };
-        const bool may_mtp = a.spec > 0;
+        const bool may_mtp = spec > 0;
         // drafts in order of their chance up to the full window, the plan the prefix with the most tokens a ms (a window's ms is not
         // convex in its rows: 6 cost more than 5 a row, and long runs of prompt lookup pay best in the largest windows)
         auto make = [&](bool m, bool explore) {
@@ -996,11 +1078,17 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                 }
                 return !(inp->bstopped(i, seq) || inp->yielded(i, seq) || inp->stop_now);
             });
-        } catch (const std::runtime_error& ex) {   // the slot cannot take it (room): refused, the engine state as it was
+        } catch (const std::runtime_error& ex) {
             const std::string w = ex.what();
-            if (w.rfind("refused: ", 0) != 0) throw;
-            o.say("ERR BGEN: " + w.substr(9));
-            return;
+            if (w.rfind("refused: ", 0) == 0) {   // the slot cannot take it (room): refused, the engine state as it was
+                o.say("ERR BGEN: " + w.substr(9));
+                return;
+            }
+            if (image_error(w)) {   // a picture the slot or engine cannot take: the request's ERR, not the engine's end
+                o.say("ERR BGEN: " + w);
+                return;
+            }
+            throw;
         }
         const double prompt_ms = ms_since(t0);
         if (turns)
@@ -1023,6 +1111,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         }
         const auto t1 = Clock::now();
         const int tok = x.pk ? x.pk->pick(e.batch_logits(i), x.recent) : first;
+        if (x.pk && tok != first) e.batch_drop_draft(i);   // the read's draft is for the greedy row, not the sampled token
         o.say("T " + std::to_string(tok));
         if (r.s.penalizes()) x.recent.push_back(tok);
         const bool eos = e.is_eos(tok), more = !eos && r.max_new > 1 && e.batch_room(i) >= 2;
@@ -1085,6 +1174,8 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         try {
             r = parse_gen(line, e.vocab(), a.vision ? e.image_pad() : -1, a.vision ? e.image_width() : 0);
             if ((long) r.ids.size() + r.max_new + 8 > max_ctx) throw std::runtime_error(cmd + ": prompt + max_new exceed the context");
+            std::string why;
+            if (!check_images(r, e.image_width(), max_ctx, why)) throw std::runtime_error(cmd + ": " + why);
         } catch (const std::exception& ex) {
             o.say(std::string("ERR ") + ex.what());
             continue;
@@ -1158,6 +1249,11 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                          total, kept, total - kept, prompt_ms, (total - kept) * 1000.0 / std::max(prompt_ms, 1e-3), st.generated, st.decode_ms,
                          st.generated * 1000.0 / std::max(st.decode_ms, 1e-3), st.rounds, st.drafts_accepted, st.drafts_offered, finish_name(f));
         } catch (const std::exception& ex) {   // the engine's state after a failure part way is unknown: the server starts it again
+            if (image_error(ex.what())) {   // a picture the engine refuses: the request's error, the engine goes on
+                o.say(std::string("ERR GEN: ") + ex.what());
+                inp->end();
+                continue;
+            }
             o.say(std::string("ERR ") + ex.what());
             std::fprintf(stderr, "q4e serve: failed: %s\n", ex.what());
             return 1;

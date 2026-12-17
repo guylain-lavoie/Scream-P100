@@ -10,9 +10,38 @@
 
 namespace q4e {
 
+#include "q4e_iqtab.cuh"
+
 constexpr int IQ3S_SB = 112;    // as stored on the card (above)
 constexpr int IQ4XS_SB = 136;
 constexpr int IQ3S_QS = 0, IQ3S_SG = 64, IQ3S_QH = 96, IQ3S_SC = 104, IQ3S_D = 108;
+// ISTA GSQ-RCO experts (15 Dec 2026): compact per-superblock layouts, padded only to 4-byte alignment (repack_iq in q4e.cu):
+// a quarter's 16-byte data blocks are packed apart (4 q * 16 bytes), then the shared auxiliary bytes once per superblock:
+// IQ3_XXS 100 (a[4] | aux[4] 8B | d), IQ2_XXS 68 (a[4] | d), IQ2_XS 76 (a[4] | scale pairs 2B*4 | d),
+// IQ2_S 84 (a[4] | qh[8] | sc[8] | d), IQ1_M 64 (4 * 16B quarter records, as before).
+constexpr int IQ3XXS_SB = 100;
+constexpr int IQ2XXS_SB = 68;
+constexpr int IQ2XS_SB = 76;
+constexpr int IQ2S_SB = 84;
+constexpr int IQ1M_SB = 64;
+__host__ __device__ constexpr int iq_sb_bytes(int ty) {
+    switch (ty) {
+        case T_IQ3_S: return IQ3S_SB;
+        case T_IQ4_XS: return IQ4XS_SB;
+        case T_IQ3_XXS: return IQ3XXS_SB;
+        case T_IQ2_XXS: return IQ2XXS_SB;
+        case T_IQ2_XS: return IQ2XS_SB;
+        case T_IQ2_S: return IQ2S_SB;
+        case T_IQ1_M: return IQ1M_SB;
+        default:
+#ifdef __CUDA_ARCH__
+            __trap();
+#else
+            __builtin_trap();
+#endif
+            return 0;
+    }
+}
 
 // ggml's iq3s_grid: 512 rows of 4 magnitudes (odd, 1..15), one byte each
 __device__ const uint32_t g_iq3s_grid[512] = {
@@ -126,6 +155,30 @@ struct IQQ<T_IQ3_S> {
     uint2 sg;   // their 4 sign bytes each
     uint4 tl;   // qh[8] | scales[4] | d | pad
 };
+// ISTA GSQ-RCO: one quarter record a pair of 32-value blocks, laid out by repack_iq_new in q4e.cu
+template <>
+struct IQQ<T_IQ3_XXS> {
+    uint4 a, b;   // a: the two blocks' 8 grid-code bytes; b.x/b.y their aux32, b.z d (f16)
+};
+template <>
+struct IQQ<T_IQ2_XXS> {
+    uint4 a, b;   // a.x/a.y block 0: code word, aux32; a.z/a.w block 1; b.x d
+};
+template <>
+struct IQQ<T_IQ2_XS> {
+    uint4 a, b;   // a.x/a.y block 0's four uint16 entries; a.z/a.w block 1; b.x scales 0/1 | d << 16
+};
+template <>
+struct IQQ<T_IQ2_S> {
+    uint4 a, b;   // a.x/a.y idx lows, a.z/a.w sign bytes; b.x qh0, qh1, sc0, sc1; b.y d
+};
+template <>
+struct IQQ<T_IQ1_M> {
+    uint4 a;      // a.x/a.y qs of the two blocks; a.z their qh bytes; a.w sc (16) | d << 16
+};
+// 4-byte and 2-byte loads of the compact IQ superblocks (strides are multiples of 4, so these are aligned)
+__device__ __forceinline__ uint32_t iq_ld32(const uint8_t* p) { return __ldg((const uint32_t*) p); }
+__device__ __forceinline__ uint32_t iq_ld16(const uint8_t* p) { return (uint32_t) __ldg((const unsigned short*) p); }
 template <int TY>
 __device__ __forceinline__ void iq_qload(const uint8_t* __restrict__ b, int q, IQQ<TY>& r) {
     if constexpr (TY == T_IQ4_XS) {   // 8-byte aligned superblocks
@@ -133,16 +186,154 @@ __device__ __forceinline__ void iq_qload(const uint8_t* __restrict__ b, int q, I
         const uint8_t* p = b + 8 + 32 * q;
 #pragma unroll
         for (int k = 0; k < 4; ++k) *(uint2*) &r.w[2 * k] = __ldg((const uint2*) (p + 8 * k));
-    } else {
+    } else if constexpr (TY == T_IQ3_S) {
         r.qs = __ldg((const uint4*) (b + IQ3S_QS + 16 * q));
         r.sg = __ldg((const uint2*) (b + IQ3S_SG + 8 * q));
         r.tl = __ldg((const uint4*) (b + IQ3S_QH));
+    } else if constexpr (TY == T_IQ1_M) {
+        r.a = __ldg((const uint4*) (b + 16 * q));
+    } else if constexpr (TY == T_IQ3_XXS) {
+        const uint8_t* p = b + 16 * q;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        const uint8_t* pa = b + 64 + 8 * q;
+        r.b = make_uint4(iq_ld32(pa), iq_ld32(pa + 4), iq_ld16(b + 96), 0);
+    } else if constexpr (TY == T_IQ2_XXS) {
+        const uint8_t* p = b + 16 * q;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        r.b = make_uint4(iq_ld16(b + 64), 0, 0, 0);
+    } else if constexpr (TY == T_IQ2_XS) {
+        const uint8_t* p = b + 16 * q;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        r.b = make_uint4(iq_ld16(b + 64 + 2 * q) | (iq_ld16(b + 72) << 16), 0, 0, 0);
+    } else if constexpr (TY == T_IQ2_S) {
+        const uint8_t* p = b + 16 * q;
+        r.a = make_uint4(iq_ld32(p), iq_ld32(p + 4), iq_ld32(p + 8), iq_ld32(p + 12));
+        r.b = make_uint4(iq_ld16(b + 64 + 2 * q) | (iq_ld16(b + 72 + 2 * q) << 16), iq_ld16(b + 80), 0, 0);
+    } else {
+        static_assert(TY != TY, "iq_qload: unsupported IQ type");
     }
 }
 __device__ __forceinline__ uint32_t iq_byte(uint32_t w, int i) { return (w >> (8 * i)) & 0xFFu; }
+// 4 floats from xq: a plain float4 when xq is 16-byte aligned (stage68's 68-float pieces), else scalar loads (stage_padded's
+// 65-float pieces put quarter q at a 4-byte offset for q != 0: a float4 load there is a misaligned address on the card)
+template <bool A16>
+__device__ __forceinline__ float4 iq_ld4(const float* p) {
+    if constexpr (A16) return *(const float4*) p;
+    return make_float4(p[0], p[1], p[2], p[3]);
+}
+// ISTA GSQ-RCO low-bit experts: helpers for a loaded quarter record
+__device__ __forceinline__ float iq_h16(uint32_t u) {
+    __half_raw h;
+    h.x = (unsigned short) (u & 0xFFFFu);
+    return __half2float(__half(h));
+}
+template <bool A16>
+__device__ __forceinline__ float iq_dot4s(uint32_t grid, uint32_t snib, const float* x) {
+    const float4 f = iq_s8x4(iq3_signed(grid, snib));
+    const float4 xx = iq_ld4<A16>(x);
+    return f.x * xx.x + f.y * xx.y + f.z * xx.z + f.w * xx.w;
+}
+template <bool A16>
+__device__ __forceinline__ float iq_dot8s(uint64_t grid, uint32_t signs, float db, const float* x) {
+    const uint32_t lo = (uint32_t) grid, hi = (uint32_t) (grid >> 32);
+    const float4 fl = iq_s8x4(iq3_signed(lo, signs)), fh = iq_s8x4(iq3_signed(hi, signs >> 4));
+    const float4 xl = iq_ld4<A16>(x), xh = iq_ld4<A16>(x + 4);
+    return db * (fl.x * xl.x + fl.y * xl.y + fl.z * xl.z + fl.w * xl.w + fh.x * xh.x + fh.y * xh.y + fh.z * xh.z + fh.w * xh.w);
+}
+// one 32-value block (i = 0 or 1) of a quarter record, dotted with xb[0..31]
+template <int TY, bool A16>
+__device__ __forceinline__ float iq_dot_blk_new(const IQQ<TY>& r, int i, const float* xb) {
+    if constexpr (TY == T_IQ3_XXS) {
+        const float d = iq_h16(r.b.z);
+        const uint32_t aux = i ? r.b.y : r.b.x;
+        const uint32_t w0 = i ? r.a.z : r.a.x, w1 = i ? r.a.w : r.a.y;
+        const float db = d * (float) (1 + 2 * (int) (aux >> 28)) * 0.25f;
+        float acc = 0.f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t bp = (l < 2 ? w0 : w1) >> (8 * (2 * (l & 1)));
+            const uint32_t signs = g_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+            const float a = iq_dot4s<A16>(g_iq3xxs_grid[bp & 0xFFu], signs, xb + 8 * l) +
+                            iq_dot4s<A16>(g_iq3xxs_grid[(bp >> 8) & 0xFFu], signs >> 4, xb + 8 * l + 4);
+            acc += db * a;
+        }
+        return acc;
+    } else if constexpr (TY == T_IQ2_XXS) {
+        const float d = iq_h16(r.b.x);
+        const uint32_t w0 = i ? r.a.z : r.a.x, aux = i ? r.a.w : r.a.y;
+        const float db = d * (float) (1 + 2 * (int) (aux >> 28)) * 0.125f;
+        float acc = 0.f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t signs = g_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+            acc += iq_dot8s<A16>(g_iq2xxs_grid[(w0 >> (8 * l)) & 0xFFu], signs, db, xb + 8 * l);
+        }
+        return acc;
+    } else if constexpr (TY == T_IQ2_XS) {
+        const float d = iq_h16(r.b.x >> 16);
+        const uint32_t w0 = i ? r.a.z : r.a.x, w1 = i ? r.a.w : r.a.y;
+        const uint32_t sc = (r.b.x >> (8 * i)) & 0xFFu;
+        const float db0 = d * (float) (1 + 2 * (int) (sc & 15)) * 0.125f, db1 = d * (float) (1 + 2 * (int) (sc >> 4)) * 0.125f;
+        float acc = 0.f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t e = l < 2 ? ((w0 >> (16 * l)) & 0xFFFFu) : ((w1 >> (16 * (l - 2))) & 0xFFFFu);
+            acc += iq_dot8s<A16>(g_iq2xs_grid[e & 511u], g_ksigns_iq2xs[e >> 9], l < 2 ? db0 : db1, xb + 8 * l);
+        }
+        return acc;
+    } else if constexpr (TY == T_IQ2_S) {
+        const float d = iq_h16(r.b.y);
+        const uint32_t iw = i ? r.a.y : r.a.x, sw = i ? r.a.w : r.a.z;
+        const uint32_t qh = (r.b.x >> (8 * i)) & 0xFFu, sc = (r.b.x >> (16 + 8 * i)) & 0xFFu;
+        const float db0 = d * (float) (1 + 2 * (int) (sc & 15)) * 0.125f, db1 = d * (float) (1 + 2 * (int) (sc >> 4)) * 0.125f;
+        float acc = 0.f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((iw >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+            acc += iq_dot8s<A16>(g_iq2s_grid[idx], (sw >> (8 * l)) & 0xFFu, l < 2 ? db0 : db1, xb + 8 * l);
+        }
+        return acc;
+    } else if constexpr (TY == T_IQ1_M) {
+        const uint32_t qsw = i ? r.a.y : r.a.x;
+        const uint32_t qhw = (r.a.z >> (16 * i)) & 0xFFFFu;
+        const uint32_t qh0 = qhw & 0xFFu, qh1 = qhw >> 8;
+        const uint32_t scq = r.a.w & 0xFFFFu;
+        const float d = iq_h16(r.a.w >> 16);
+        const int sh = 6 * i;
+        const float dl1 = d * (float) (2 * (int) ((scq >> sh) & 7u) + 1);
+        const float dl2 = d * (float) (2 * (int) ((scq >> (sh + 3)) & 7u) + 1);
+        const uint32_t idx[4] = {qsw & 0xFFu, (qsw >> 8) & 0xFFu, (qsw >> 16) & 0xFFu, (qsw >> 24) & 0xFFu};
+        const uint32_t id[4] = {idx[0] | ((qh0 << 8) & 0x700u), idx[1] | ((qh0 << 4) & 0x700u), idx[2] | ((qh1 << 8) & 0x700u),
+                                idx[3] | ((qh1 << 4) & 0x700u)};
+        const float delta[4] = {qh0 & 0x08u ? -0.125f : 0.125f, qh0 & 0x80u ? -0.125f : 0.125f, qh1 & 0x08u ? -0.125f : 0.125f,
+                                qh1 & 0x80u ? -0.125f : 0.125f};
+        float acc = 0.f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float dl = l < 2 ? dl1 : dl2;
+            const uint32_t gv = g_iq1s_grid_gpu[id[l]];
+            float a = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int shb = j < 4 ? 8 * j : 8 * (j - 4) + 4;
+                const int nib = (int) ((gv >> shb) & 15u);
+                a += (dl * ((float) (nib - 1) + delta[l])) * xb[8 * l + j];
+            }
+            acc += a;
+        }
+        return acc;
+    } else {
+        static_assert(TY != TY, "iq_dot_blk_new: unsupported IQ type");
+        return 0.f;
+    }
+}
+template <int TY, bool A16>
+__device__ __forceinline__ float iq_qdot_new(const IQQ<TY>& r, const float* xq) {
+    return iq_dot_blk_new<TY, A16>(r, 0, xq) + iq_dot_blk_new<TY, A16>(r, 1, xq + 32);
+}
 // the quarter's dot with x[0..63] (its values in order); the same sums in every kernel that uses it. SG: IQ3_S's grid from gs
-// (a block's copy in shared memory) instead of global memory (the same values)
-template <int TY, bool SG = false>
+// (a block's copy in shared memory) instead of global memory (the same values). A16: xq is 16-byte aligned (stage68)
+template <int TY, bool SG = false, bool A16 = false>
 __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* xq, const uint32_t* gs = nullptr) {
     if constexpr (TY == T_IQ4_XS) {
         __half_raw dr;
@@ -160,7 +351,7 @@ __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* x
                 uint32_t lo, hi;
                 iq4_lut8(r.w[4 * i + k], lo, hi);
                 const float4 fl = iq_s8x4(lo), fh = iq_s8x4(hi);
-                const float4 xa = *(const float4*) (xq + 32 * i + 4 * k), xb = *(const float4*) (xq + 32 * i + 16 + 4 * k);
+                const float4 xa = iq_ld4<A16>(xq + 32 * i + 4 * k), xb = iq_ld4<A16>(xq + 32 * i + 16 + 4 * k);
                 a += fl.x * xa.x, a += fh.x * xb.x;
                 a += fl.y * xa.y, a += fh.y * xb.y;
                 a += fl.z * xa.z, a += fh.z * xb.z;
@@ -169,7 +360,7 @@ __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* x
             acc += d * (float) (ls - 32) * a;
         }
         return acc;
-    } else {   // IQ3_S
+    } else if constexpr (TY == T_IQ3_S) {
         __half_raw dr;
         dr.x = (unsigned short) (r.tl.w & 0xFFFFu);
         const float d = __half2float(__half(dr));
@@ -190,7 +381,7 @@ __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* x
                 const uint32_t g1 = SG ? gs[i1] : iq3_grid(i1), g2 = SG ? gs[i2] : iq3_grid(i2);
                 const uint32_t s = iq_byte(sw, l);
                 const float4 f1 = iq_s8x4(iq3_signed(g1, s)), f2 = iq_s8x4(iq3_signed(g2, s >> 4));
-                const float4 xa = *(const float4*) (xq + 32 * i + 8 * l), xb = *(const float4*) (xq + 32 * i + 8 * l + 4);
+                const float4 xa = iq_ld4<A16>(xq + 32 * i + 8 * l), xb = iq_ld4<A16>(xq + 32 * i + 8 * l + 4);
                 a += f1.x * xa.x, a += f2.x * xb.x;
                 a += f1.y * xa.y, a += f2.y * xb.y;
                 a += f1.z * xa.z, a += f2.z * xb.z;
@@ -199,6 +390,12 @@ __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* x
             acc += d * (float) (1 + 2 * (int) ((scb >> (4 * i)) & 0xFu)) * a;
         }
         return acc;
+    } else if constexpr (TY == T_IQ3_XXS || TY == T_IQ2_XXS || TY == T_IQ2_XS || TY == T_IQ2_S || TY == T_IQ1_M) {
+        (void) q; (void) gs;
+        return iq_qdot_new<TY, A16>(r, xq);
+    } else {
+        static_assert(TY != TY, "iq_qdot: unsupported IQ type");
+        return 0.f;
     }
 }
 template <int TY>
@@ -225,7 +422,7 @@ __device__ __forceinline__ float iq_blk32(const uint8_t* __restrict__ b, int ib,
                  fh.z * x[18 + 4 * k] + fl.w * x[4 * k + 3] + fh.w * x[19 + 4 * k];
         }
         return d * (float) (ls - 32) * a;
-    } else {
+    } else if constexpr (TY == T_IQ3_S) {
         const float d = h2f(b + IQ3S_D);
         const int sc = (__ldg(b + IQ3S_SC + q) >> (4 * i)) & 0xF;
         const uint8_t* qs = b + IQ3S_QS + 8 * ib;
@@ -241,6 +438,13 @@ __device__ __forceinline__ float iq_blk32(const uint8_t* __restrict__ b, int ib,
                  f2.y * x[8 * l + 5] + f2.z * x[8 * l + 6] + f2.w * x[8 * l + 7];
         }
         return d * (float) (1 + 2 * sc) * a;
+    } else if constexpr (TY == T_IQ3_XXS || TY == T_IQ2_XXS || TY == T_IQ2_XS || TY == T_IQ2_S || TY == T_IQ1_M) {
+        IQQ<TY> r;
+        iq_qload<TY>(b, q, r);
+        return iq_dot_blk_new<TY, false>(r, i, x);
+    } else {
+        static_assert(TY != TY, "iq_blk32: unsupported IQ type");
+        return 0.f;
     }
 }
 
