@@ -1203,7 +1203,11 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
 #else
         L.snapS = dalloc((size_t) (TMAX - 1) * 16 * HS * HS);
 #endif
+#ifdef Q4E_TITAN
+        L.snapC = dalloc((size_t) (titan_snap_t() - 1) * 3 * 4096);   // Q4E_SNAP_T
+#else
         L.snapC = dalloc((size_t) (TMAX - 1) * 3 * 4096);
+#endif
     } else {
         const GTensor& wq = g.t(blk(il, "attn_q.weight"));   // [q | gate] a head: 512 rows
         const GTensor& wk = g.t(blk(il, "attn_k.weight"));
@@ -1284,7 +1288,11 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         L.ple_nc = upload_f(f32_of(g.t(blk(il, "ple_norm_conv.weight"))));
         L.ple_conv = upload_f(f32_of(g.t(blk(il, "ple_conv1d.weight"))));
         L.ple_hist = dalloc((size_t) 9 * D);
+#ifdef Q4E_TITAN
+        L.snapP = dalloc((size_t) (titan_snap_t() - 1) * 9 * D);   // Q4E_SNAP_T
+#else
         L.snapP = dalloc((size_t) (TMAX - 1) * 9 * D);
+#endif
     }
     // MoE
     {
