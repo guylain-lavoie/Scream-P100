@@ -12,6 +12,8 @@
 // Build (P100):   nvcc -O3 -std=c++17 -arch=sm_60 -ccbin g++-13 -diag-suppress 177 -I../src -o mb_qsa2 mb_qsa2.cu
 // Build (sm_75):  the same with -arch=sm_75
 // Run:            ./mb_qsa2 [T = 1024] [R = 20]
+// Int8 K/V rows (Q4E_KV_INT8=1): tests/test_qsa2_int8.cu checks k_pf_qsa2<true> against k_pf_qsa<false> and
+// k_pf_qsap<false> (one tier, two tiers, whole and gathered staging, pf_qsa dispatch) and times it.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -121,13 +123,13 @@ static Data make_data(int T, int r0, std::mt19937& rng) {
 }
 
 enum Kern { QSA, QSAP, QSA2 };
-static const char* kname[] = {"k_pf_qsa<true>", "k_pf_qsap<true>", "k_pf_qsa2"};
+static const char* kname[] = {"k_pf_qsa<true>", "k_pf_qsap<true>", "k_pf_qsa2<false>"};
 // one launch of kernel k (the engine's grid and block)
 template <class... A>
 static void launch(Kern k, dim3 grid, cudaStream_t st, A... a) {
     if (k == QSA) pf::k_pf_qsa<true><<<grid, 256, 0, st>>>(a...);
     else if (k == QSAP) pf::k_pf_qsap<true><<<grid, 256, 0, st>>>(a...);
-    else pf::k_pf_qsa2<<<grid, 64, 0, st>>>(a...);
+    else pf::k_pf_qsa2<false><<<grid, 64, 0, st>>>(a...);
     CK(cudaGetLastError());
 }
 static size_t ndiff(const std::vector<float>& x, const std::vector<float>& y, const char* what) {
@@ -154,11 +156,11 @@ int main(int argc, char** argv) {
                 R0, QSA_SEG);
     {
         cudaFuncAttributes fa;
-        CK(cudaFuncGetAttributes(&fa, pf::k_pf_qsa2));
+        CK(cudaFuncGetAttributes(&fa, pf::k_pf_qsa2<false>));
         int nb = 0;
-        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, pf::k_pf_qsa2, 64, 0));
-        std::printf("k_pf_qsa2: %d registers, %zu bytes of shared memory, %zu of local, %d blocks an SM\n", fa.numRegs, fa.sharedSizeBytes, fa.localSizeBytes,
-                    nb);
+        CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, pf::k_pf_qsa2<false>, 64, 0));
+        std::printf("k_pf_qsa2<false>: %d registers, %zu bytes of shared memory, %zu of local, %d blocks an SM\n", fa.numRegs, fa.sharedSizeBytes,
+                    fa.localSizeBytes, nb);
         CK(cudaFuncGetAttributes(&fa, pf::k_pf_qsap<true>));
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, pf::k_pf_qsap<true>, 256, 0));
         std::printf("k_pf_qsap<true>: %d registers, %zu bytes of shared memory, %zu of local, %d blocks an SM\n", fa.numRegs, fa.sharedSizeBytes,
@@ -201,22 +203,22 @@ int main(int argc, char** argv) {
         return ts[ts.size() / 2];
     };
     size_t bad = 0;
-    // the three kernels' parts (and times) of one case: k_pf_qsap<true> against k_pf_qsa<true>, k_pf_qsa2 against both (k_pf_qsap<true>
-    // is the engine's default, Q4E_PF_QSAP on since 8 Dec)
+    // the three kernels' parts (and times) of one case: k_pf_qsap<true> against k_pf_qsa<true>, k_pf_qsa2<false> against both
+    // (k_pf_qsap<true> is the engine's default, Q4E_PF_QSAP on since 8 Dec)
     auto report = [&](const char* tag, const std::vector<float>* h, const float* tt, bool timed) {
         const size_t pa = ndiff(h[QSAP], h[QSA], "k_pf_qsap<true> against k_pf_qsa<true>");
-        const size_t qa = ndiff(h[QSA2], h[QSA], "k_pf_qsa2 against k_pf_qsa<true>");
-        const size_t qp = ndiff(h[QSA2], h[QSAP], "k_pf_qsa2 against k_pf_qsap<true>");
+        const size_t qa = ndiff(h[QSA2], h[QSA], "k_pf_qsa2<false> against k_pf_qsa<true>");
+        const size_t qp = ndiff(h[QSA2], h[QSAP], "k_pf_qsa2<false> against k_pf_qsap<true>");
         bad += pa + qa + qp;
         if (timed) {
-            std::printf("  %s  k_pf_qsa<true>   %7.2f us a token\n", tag, tt[QSA]);
-            std::printf("  %s  k_pf_qsap<true>  %7.2f us a token (%5.1f %% of k_pf_qsa)                      differing floats: %zu against k_pf_qsa\n",
+            std::printf("  %s  k_pf_qsa<true>    %7.2f us a token\n", tag, tt[QSA]);
+            std::printf("  %s  k_pf_qsap<true>   %7.2f us a token (%5.1f %% of k_pf_qsa)                      differing floats: %zu against k_pf_qsa\n",
                         tag, tt[QSAP], 100.f * tt[QSAP] / tt[QSA], pa);
-            std::printf("  %s  k_pf_qsa2        %7.2f us a token (%5.1f %% of k_pf_qsap, %5.1f %% of k_pf_qsa)  differing floats: %zu against k_pf_qsap, %zu against "
+            std::printf("  %s  k_pf_qsa2<false> %7.2f us a token (%5.1f %% of k_pf_qsap, %5.1f %% of k_pf_qsa)  differing floats: %zu against k_pf_qsap, %zu against "
                         "k_pf_qsa\n",
                         tag, tt[QSA2], 100.f * tt[QSA2] / tt[QSAP], 100.f * tt[QSA2] / tt[QSA], qp, qa);
         } else
-            std::printf("  %s  differing floats: k_pf_qsap against k_pf_qsa %zu, k_pf_qsa2 against k_pf_qsap %zu, against k_pf_qsa %zu\n", tag, pa, qp,
+            std::printf("  %s  differing floats: k_pf_qsap against k_pf_qsa %zu, k_pf_qsa2<false> against k_pf_qsap %zu, against k_pf_qsa %zu\n", tag, pa, qp,
                         qa);
     };
     char tag[64];
@@ -314,7 +316,7 @@ int main(int argc, char** argv) {
                     for (int s = 0; s < nseg; ++s) {
                         const int r0 = s * QSA_SEG, r1 = std::min(e.NPOS, (s + 1) * QSA_SEG);
                         if (ga) {
-                            pf::k_seg_list<<<1, 1024, 0, st>>>(need, s, map, list, cnt);
+                            pf::k_seg_list<<<1, QSA_SEG / 64, 0, st>>>(need, s, map, list, cnt);
                             pf::k_seg_gather<<<64, 256, 0, st>>>(e.K, e.V, list, cnt, Ks, Vs);
                         } else {
                             CK(cudaMemcpyAsync(Ks, e.K + (size_t) r0 * 256, (size_t) (r1 - r0) * 512, cudaMemcpyDeviceToDevice, st));

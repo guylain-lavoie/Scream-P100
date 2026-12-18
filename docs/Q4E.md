@@ -279,7 +279,9 @@ feature list; the upstream implementation was not inspected for this work.
 - **K/V in f16 by default**, as llama.cpp's default cache. First-token KL against llama.cpp on 16 prompts: median 0.00101, mean 0.0230,
   the same first token in 15 of 16 (with f32 K/V: 0.00099 / 0.0225 / 15). On 4 long prompts (2.5k-14k) against llama.cpp
   with f32 K/V: mean KL 0.081. `Q4E_KV_INT8=1` opts into an 8-bit K/V cache (Q8_0-like blocks of 32): it is a quantized
-  memory trade-off, not bit-identical to f16, and the exactness statements here apply to the default f16 path.
+  memory trade-off, not bit-identical to f16, and the exactness statements here apply to the default f16 path. With
+  `Q4E_KV_INT8=1`, `Q4E_PF_QSA2=1` reads the 272-byte rows directly and gives the same parts as `k_pf_qsa<false>` /
+  `k_pf_qsap<false>` (int8 dequantized by the same `kv_deq8` helper; `engine-q4e/tests/test_qsa2_int8.cu`).
 - **Two tiers give the same bits as one.** A 120k prompt read with a cache of 40,960 positions on the cards and the rest in
   host memory gives the same logits and tokens as with every position on the cards.
 - A prompt read by the windows in an extra slot (above) sums in f32 where the chunked read multiplies in f16: its first
@@ -506,7 +508,7 @@ A trunk can be given as a GGUF (`--native`) plus Strata's native packs:
 | `Q4E_CTX` | `--max-context` | positions of K/V (a multiple of 256) |
 | `Q4E_KV_KEEP_MIB` | 1500 | card memory left beside K/V when every position fits on the cards |
 | `Q4E_KV_CACHE` | as fits | at most this many positions on the cards (tests) |
-| `Q4E_KV_INT8=1` | off (f16) | 8-bit K/V rows (Q8_0-like blocks of 32: 256 int8 values + 8 f16 scales = 272 bytes a row, K+V 544 bytes a position a layer a card vs 1,024 at f16). Opt-in quantized cache, not bit-identical to f16; halves K/V memory and lets 204,800 positions fit on 11 GB cards. QSA indexer keys stay f16 |
+| `Q4E_KV_INT8=1` | off (f16) | 8-bit K/V rows (Q8_0-like blocks of 32: 256 int8 values + 8 f16 scales = 272 bytes a row, K+V 544 bytes a position a layer a card vs 1,024 at f16). Opt-in quantized cache, not bit-identical to f16; halves K/V memory and lets 204,800 positions fit on 11 GB cards. QSA indexer keys stay f16. `k_pf_qsa2<true>` (`Q4E_PF_QSA2=1`) reads these rows directly with the same parts as `k_pf_qsa<false>` / `k_pf_qsap<false>` (18 Dec; `engine-q4e/tests/test_qsa2_int8.cu`) |
 | `Q4E_OFF=q6x` | no pad | Q6_K experts padded to 224 bytes a superblock as before 12 Dec (the same bits; default `T_Q6_KX`: no pad, ~0.4 GB a card less in UD-Q5_K_XL) |
 | `Q4E_CKP_LOAD=0` | at load | the recurrent states' checkpoint (~33 MB a card) taken at the first prompt read's end, as before 13 Dec (issue #56: on a card the K/V and the slots had filled, that allocation failed) |
 | `Q4E_MEMLOG=1` | off | the cards' free memory after a prompt read and after its checkpoint, on stderr |
@@ -530,7 +532,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
-| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
+| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %). With `Q4E_KV_INT8=1` it dequantizes the 272-byte int8 rows through `kv_deq8`, the same parts as `k_pf_qsa<false>` / `k_pf_qsap<false>` (sm_61 kernel bench at ~36k, G 2, 18 Dec after the review fixes: 5.88 against `k_pf_qsap<false>`'s 13.22 and `k_pf_qsa<false>`'s 16.21 µs a token; a ~36k int8 read through the server: 43.6-43.8 s / 822-826 tok/s off against 40.6-40.8 s / 883-887 tok/s on, +7.4 %; `tests/test_qsa2_int8.cu`) |
 | `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk |
 
 On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=name` turns on the ones not listed here):
@@ -557,7 +559,9 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 `Q4E_PF_QSAP=0` turns off the read's counterpart of `a3p` (`k_pf_qsap`, on since 8 Dec: the 36k read −2 %, 137k −1.8 %).
 `Q4E_PF_QSA2=1` (above, in both configs since 16 Dec) takes the place of both; without it the engine runs `k_pf_qsap` as before.
 `bench/mb_qsa2.cu` times the three and checks every part they write (P100 at ~36k: `k_pf_qsa` 7.82, `k_pf_qsap` 7.10,
-`k_pf_qsa2` 4.78 µs a token). The thread layout follows `k_qsa_attend_c` in JahadTK's
+`k_pf_qsa2<false>` 4.78 µs a token). `engine-q4e/tests/test_qsa2_int8.cu` does the same for `Q4E_KV_INT8=1` with
+`k_pf_qsa2<true>` against `k_pf_qsa<false>` / `k_pf_qsap<false>` (one tier, two tiers, whole and gathered staged
+segments, and `pf_qsa`'s dispatch) and times it. The thread layout follows `k_qsa_attend_c` in JahadTK's
 [Project Neo](https://github.com/JahadTK/Project-Neo) (`attnc.cu`, MIT).
 `Q4E_NUMA=1` puts each card's host memory (the K/V tier, the raw keys, the parked conversations) on the card's own NUMA node,
 an alternative to `run.sh`'s `numactl --interleave=all` (the same speed on our board).
@@ -614,8 +618,9 @@ one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install i
 
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation). Unit tests
-`engine-q4e/tests/test_iq_dec32.cu`, `engine-q4e/tests/test_kv_int8.cu` and `engine-q4e/tests/test_mtp_ring.cu` are plain
-nvcc executables (not part of `build.sh`). Build them from the repo root with your CUDA 12.x toolkit and host compiler, for example:
+`engine-q4e/tests/test_iq_dec32.cu`, `engine-q4e/tests/test_kv_int8.cu`, `engine-q4e/tests/test_mtp_ring.cu` and
+`engine-q4e/tests/test_qsa2_int8.cu` are plain nvcc executables (not part of `build.sh`). Build them from the repo root with
+your CUDA 12.x toolkit and host compiler, for example:
 
 ```bash
 CUDA=/path/to/cuda CXX=g++-13   # a CUDA 12.x toolkit and its accepted host compiler
@@ -627,8 +632,10 @@ ARCH=sm_61                      # sm_60 for P100; sm_61 for Titan Xp / GTX 1080 
 ```
 
 `Q4E_TITAN` exposes the `iq_dec32` helpers this test checks (use it for both architectures). The same line builds
-`test_kv_int8.cu` with `-o /tmp/test_kv_int8`; the `-U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L` flags are
-needed on glibc 2.41 and harmless elsewhere. The header comments in each test file have the complete build line.
+`test_kv_int8.cu` with `-o /tmp/test_kv_int8`. For `test_qsa2_int8.cu` on sm_61 / Titan Xp / 1080 Ti keep `-arch=sm_61
+-DQ4E_TITAN`; on sm_60 / P100 use `-arch=sm_60` without `-DQ4E_TITAN` (QSA_SEG 65536, `k_seg_list` 1024 threads). The
+`-U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L` flags are needed on glibc 2.41 and harmless elsewhere. The
+header comments in each test file have the complete build line.
 
 ## Parked conversations
 

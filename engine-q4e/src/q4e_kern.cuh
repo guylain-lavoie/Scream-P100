@@ -195,12 +195,13 @@ __device__ __forceinline__ uint2 kv_ld4p(const uint8_t* row, int i4) {
     const uint2* p = (const uint2*) (row + 8 * i4);
     return G ? __ldg(p) : *p;
 }
+// int8 dequant: 4 signed bytes times the block's scale (the value kv_up, k_pf_qsa2 and the other int8 readers compute)
+__device__ __forceinline__ float4 kv_deq8(uint32_t w, float s) {
+    const float4 f = s8x4(w);
+    return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
+}
 __device__ __forceinline__ float4 kv_up(uint2 p) {
-    if (c_kv8) {
-        const float s = __uint_as_float(p.y);
-        const float4 f = s8x4(p.x);
-        return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
-    }
+    if (c_kv8) return kv_deq8(p.x, __uint_as_float(p.y));
     return h4f(p);
 }
 __device__ __forceinline__ float4 kv_ld4(const uint8_t* row, int i4) { return kv_up(kv_ld4p<false>(row, i4)); }
