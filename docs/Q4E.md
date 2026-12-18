@@ -152,9 +152,10 @@ every run alike). Through Strata's server, 125 W a card, the four-chat config, t
 | a compaction | | 0.1-0.3 s (1.5 GB a card), 0.8-1.3 s (a full 6 GB) |
 | replies (greedy, reasoning too) | | the same, character for character, in every call that kept as much |
 
-Our server runs `Q4E_PARK_MIB=10240` (20 GB of page-locked memory for two cards); the default stays 4000 for 64 GB
+Our server runs `Q4E_PARK_MIB=12288` (24 GB of page-locked memory for two cards); the default stays 4000 for 64 GB
 machines. (18 Dec 2026: with two agents' long conversations, 6 GiB a card filled in minutes — 33 evictions and 20+
-compactions — while 10 GiB a card held the same two-agent set at 5.8 GB peak with no evictions or compactions.)
+compactions; 10 GiB a card initially held the same two-agent set at 5.8 GB peak, but later heavy traffic reached its
+ceiling with 42 evictions, 57 compactions and 80 s cold rereads, so it was raised to 12 GiB a card.)
 
 ## The MTP update of 7 Dec
 
@@ -489,10 +490,10 @@ A trunk can be given as a GGUF (`--native`) plus Strata's native packs:
 | `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
-| `Q4E_PARK_MIB` | 4000 (10240) | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces; else soft kept ancestors go first (`a kept ancestor`), then the oldest. The primary prompt checkpoint of the conversation being parked is protected; a snapshot that cannot fit beside the snapshots that cannot be evicted leaves the pool untouched |
+| `Q4E_PARK_MIB` | 4000 (12288) | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces; else soft kept ancestors go first (`a kept ancestor`), then the oldest. The primary prompt checkpoint of the conversation being parked is protected; a snapshot that cannot fit beside the snapshots that cannot be evicted leaves the pool untouched |
 | `Q4E_PARK_EXTRA_MIB` | 384 | soft budget a card for extra prompt checkpoints and old full bases of a conversation (0: no soft retention); under pressure these go before unrelated snapshots |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
-| `Q4E_PARK_PROMPT_MAX` | 32768 (65536) | prompts of up to this many positions are parked as read |
+| `Q4E_PARK_PROMPT_MAX` | 32768 (150528) | prompts of up to this many positions are parked as read |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
 | `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
 | `Q4E_PACK_DIR` (`--pack DIR`) | none | Strata's unpacked trunk pack (`index.txt`, `dense.bin`): overrides dense F32/BF16/F16 tensors and widens BF16 routers to F32; GGUF-form tensors stay from `--native` |
@@ -635,8 +636,9 @@ A conversation the engine is not reading now goes to host memory instead of bein
 over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
 (`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
 a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
-shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768; 65536 in the
-profile) are parked as read, at their checkpoint, so the same prompt sent again reads only its last token. When no gap
+shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768; 150528 in
+the profile, the full context) are parked as read, at their checkpoint, so the same prompt sent again reads only its
+last token. When no gap
 fits, the pool is compacted if the room is there in all; when it is not, soft kept ancestors go first, then the oldest,
 whatever its size. A newer snapshot of a conversation drops its exact-prefix superseded ancestors at once: one primary
 prompt checkpoint is protected, while extra prompt checkpoints and old full bases are kept as best-effort soft extras up
