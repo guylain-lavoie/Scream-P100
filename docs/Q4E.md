@@ -131,9 +131,13 @@ fitted in it together. In ten minutes of production, 7 of the main agent's 9 pro
 tokens, 35-49 s each), and the delegated agent's 145k once (128k read again, 78 s).
 
 Now, when no gap fits, the pool is compacted if the room is there in all (a memmove a card, a thread each). When it is
-not, a parked conversation's older forms go first (one that shares at least 90 % of itself with the conversation parked
-now: the turn it goes on from), then the oldest. A prompt parked as read (up to `Q4E_PARK_PROMPT_MAX`) is never an older
-form: when a reply does not come back as the model wrote it, the next prompt goes on from that prompt only.
+not, soft kept ancestors go first, then the oldest. A newer snapshot of the same conversation (an exact prefix extension,
+since 17 Dec 2026) drops its superseded ancestors at once: it keeps one primary prompt checkpoint (the longest, newest on
+a tie) protected and retains extra prompt checkpoints first, old full bases after, as best-effort soft extras up to
+`Q4E_PARK_EXTRA_MIB` a card (384 MiB). Under pressure those soft extras go first (`a kept ancestor`), then the oldest
+(`the oldest`). A prompt parked as read (up to `Q4E_PARK_PROMPT_MAX`) is what a retry goes on from when a reply is cut
+or rewritten. A snapshot larger than the pool is refused; when even evicting every evictable snapshot cannot fit the new
+one, the park leaves the pool untouched.
 
 `bench/two_agents.py`: two agents, each a system prompt, one task and a tool that returns the next lines of a source file
 (500 and 380 lines a call), the replies sent back as they came (reasoning included), 8 turns each, one at a time, greedy,
@@ -148,8 +152,9 @@ every run alike). Through Strata's server, 125 W a card, the four-chat config, t
 | a compaction | | 0.1-0.3 s (1.5 GB a card), 0.8-1.3 s (a full 6 GB) |
 | replies (greedy, reasoning too) | | the same, character for character, in every call that kept as much |
 
-Our server runs `Q4E_PARK_MIB=6000` (12 GB of page-locked memory for two cards, ~420k tokens parked); the default stays
-4000 for 64 GB machines.
+Our server runs `Q4E_PARK_MIB=10240` (20 GB of page-locked memory for two cards); the default stays 4000 for 64 GB
+machines. (18 Dec 2026: with two agents' long conversations, 6 GiB a card filled in minutes — 33 evictions and 20+
+compactions — while 10 GiB a card held the same two-agent set at 5.8 GB peak with no evictions or compactions.)
 
 ## The MTP update of 7 Dec
 
@@ -484,9 +489,10 @@ A trunk can be given as a GGUF (`--native`) plus Strata's native packs:
 | `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
-| `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
+| `Q4E_PARK_MIB` | 4000 (10240) | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces; else soft kept ancestors go first (`a kept ancestor`), then the oldest. The primary prompt checkpoint of the conversation being parked is protected; a snapshot that cannot fit beside the snapshots that cannot be evicted leaves the pool untouched |
+| `Q4E_PARK_EXTRA_MIB` | 384 | soft budget a card for extra prompt checkpoints and old full bases of a conversation (0: no soft retention); under pressure these go before unrelated snapshots |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
-| `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
+| `Q4E_PARK_PROMPT_MAX` | 32768 (65536) | prompts of up to this many positions are parked as read |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
 | `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
 | `Q4E_PACK_DIR` (`--pack DIR`) | none | Strata's unpacked trunk pack (`index.txt`, `dense.bin`): overrides dense F32/BF16/F16 tensors and widens BF16 routers to F32; GGUF-form tensors stay from `--native` |
@@ -629,12 +635,15 @@ A conversation the engine is not reading now goes to host memory instead of bein
 over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
 (`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
 a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
-shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768) are parked as
-read, at their checkpoint, so the same prompt sent again reads only its last token. When no gap fits, the pool is
-compacted if the room is there in all; when it is not, a conversation's older forms go first, then the oldest, whatever
-its size (since 11 Dec: "Two agents' long conversations parked" above; before, the pool was first fit, oldest out). What a
-conversation costs parked is about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved
-conversations' worth.
+shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768; 65536 in the
+profile) are parked as read, at their checkpoint, so the same prompt sent again reads only its last token. When no gap
+fits, the pool is compacted if the room is there in all; when it is not, soft kept ancestors go first, then the oldest,
+whatever its size. A newer snapshot of a conversation drops its exact-prefix superseded ancestors at once: one primary
+prompt checkpoint is protected, while extra prompt checkpoints and old full bases are kept as best-effort soft extras up
+to `Q4E_PARK_EXTRA_MIB` a card (384 MiB) and evicted first under pressure. A snapshot larger than the pool is refused;
+when even evicting everything evictable cannot fit the new snapshot, the pool is left untouched (since 17-18 Dec 2026;
+before, the pool was first fit, oldest out). What a conversation costs parked is about 1.8 GB a card per 120k positions,
+so the default holds roughly two interleaved conversations' worth.
 
 Two things we measured that the knobs do not say:
 
@@ -646,8 +655,8 @@ Two things we measured that the knobs do not say:
   default 4000.
 - **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
   entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
-  tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them
-  the oldest still goes first). The pool's size is the main lever: a conversation that must not be thrown out has to
+  tens of GB free (measured before 11 Dec; soft kept ancestors of the conversation being parked now go before it, but
+  past them the oldest still goes first). The pool's size is the main lever: a conversation that must not be thrown out has to
   stay within reach of one of the cards' slots.
 
 ## Pictures

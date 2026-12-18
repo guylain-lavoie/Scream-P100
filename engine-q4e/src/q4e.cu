@@ -4133,22 +4133,130 @@ struct Engine {
     // at_ckpt (slot 0): as it was at its checkpoint (ck_pos: a prompt read's last token but one; its rows up to there and the
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
     void park_slot(int s, bool at_ckpt = false) {
+        // Validate the knobs before consuming the guard: a malformed value throws without disarming park_guard.
+        static const int pmin = env_int("Q4E_PARK_MIN", 256, 0, MAXPOS);
+        static const size_t extra_budget = (size_t) env_int("Q4E_PARK_EXTRA_MIB", 384, 0, 4096) * 1024 * 1024;
         const long guard = park_guard;   // (one park_slot only, whatever it does)
         park_guard = -1;
-        static const int pmin = env_int("Q4E_PARK_MIN", 256, 0, MAXPOS);
         if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
         const int npos = (int) h.size();
         if (npos < pmin || !park_cap()) return;
-        for (Parked& p : park)
-            if (p.toks == h) {
-                p.used = ++park_clock;
+        long dup = -1;
+        for (size_t i = 0; i < park.size(); ++i)
+            if (park[i].toks == h) { dup = (long) i; break; }
+        size_t bytes = 0;
+        if (dup < 0) {
+            each_slot_buf(k[0], s, npos, [&](void*, size_t n, bool, bool) { bytes += n; });
+            if (bytes > park_cap()) {
+                std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens, %.1f MB a card) not parked: larger than the park pool\n",
+                             s, npos, (double) bytes / 1e6);
                 return;
             }
-        size_t bytes = 0;
-        each_slot_buf(k[0], s, npos, [&](void*, size_t n, bool, bool) { bytes += n; });
-        if (bytes > park_cap()) return;
+        }
         const auto pt0 = std::chrono::steady_clock::now();
+        // Room (11 Dec, two Hermes agents at once: of 9 prompts of the agent with the shorter conversation, 7 were read again
+        // whole, ~35-49 s each, and once the longer one's 128k, 78 s, both thrown out of a pool they fitted in together: first
+        // fit left gaps a growing conversation no longer fit in, its turn parking a little more than the last turn took). When
+        // no gap fits and the room is there in all, the pool is compacted (~0.15 ms a MB moved, a thread a card). When it is
+        // not, the oldest unpinned snapshot goes (never the park_touch guard, and never one kept below). A prompt parked as
+        // read (at_ckpt) can be the retry checkpoint for a reply cut at the thinking budget or rewritten (tool call in another
+        // form): the same prompt sent again goes on from the turn's prompt only, not from the whole conversation
+        auto common = [&](const Parked& q) {
+            const size_t m = std::min(q.toks.size(), h.size());
+            return (size_t) (std::mismatch(q.toks.begin(), q.toks.begin() + (long) m, h.begin()).first - q.toks.begin());
+        };
+        // A snapshot is superseded only by an exact prefix extension (non-empty q, q.toks is a prefix of h). No fuzzy
+        // similarity: distinct conversations sharing a preamble/branch are not erased early (they stay until pool pressure);
+        // a shorter snapshot never erases a longer one (h.size() >= q.toks.size())
+        auto lineage = [&](const Parked& q) {
+            return !q.toks.empty() && q.toks.size() <= h.size() && common(q) == q.toks.size();
+        };
+        // (17 Dec: the 12 GiB pool filled with ~34 snapshots of 3 conversations, older forms and prompt checkpoints piling up
+        // until parking evicted one and compacted ~12 GB, ~2 s a park). A newer snapshot of a conversation drops its exact
+        // prefix ancestors at once. It keeps one primary prompt checkpoint (longest, newest) as a hard-protected snapshot
+        // and, as best-effort soft retention within Q4E_PARK_EXTRA_MIB a card, extra prompt checkpoints first and old full
+        // bases only if they fit what is left (full bases larger than the leftover budget are dropped); 100k-token prompts
+        // are not parked at_ckpt anyway (Q4E_PARK_PROMPT_MAX). Soft extras use idle headroom: under pool pressure they are
+        // evicted before unrelated snapshots and the primary. Pinned/guard entries stay.
+        // (Earlier: one prompt checkpoint per lineage left CP1 lost when CP2, CP3 parked; an ancestor CP1 is needed by a retry
+        // going back to P1. The extra budget keeps the recent chain without retaining every turn's full prompt forever.)
+        std::vector<long> keep;
+        long primary = -1;
+        {
+            std::vector<long> cand;
+            for (size_t i = 0; i < park.size(); ++i) {
+                const Parked& q = park[i];
+                if (q.pin || q.used == guard || !lineage(q) || (long) i == dup) continue;
+                cand.push_back((long) i);
+                if (q.prompt && (primary < 0 || q.toks.size() > park[(size_t) primary].toks.size() ||
+                                 (q.toks.size() == park[(size_t) primary].toks.size() && q.used > park[(size_t) primary].used)))
+                    primary = (long) i;
+            }
+            if (primary >= 0) keep.push_back(primary);
+            std::sort(cand.begin(), cand.end(), [&](long a, long b) {
+                const Parked& A = park[(size_t) a], &B = park[(size_t) b];
+                if (A.prompt != B.prompt) return A.prompt;   // prompt checkpoints first
+                if (A.toks.size() != B.toks.size()) return A.toks.size() > B.toks.size();
+                return A.used > B.used;
+            });
+            size_t extra = 0;
+            for (long i : cand) {
+                if (i == primary) continue;
+                if (extra + park[(size_t) i].bytes <= extra_budget) {
+                    keep.push_back(i);
+                    extra += park[(size_t) i].bytes;
+                }
+            }
+        }
+        auto kept = [&](long i) {
+            for (long k : keep) if (k == i) return true;
+            return false;
+        };
+        auto hard = [&](long i) { return i == primary; };
+        auto may_drop = [&](long i) {
+            const Parked& q = park[(size_t) i];
+            return !q.pin && q.used != guard && !kept(i) && i != dup && lineage(q);
+        };
+        int dropped = 0;
+        size_t dropped_bytes = 0, dropped_toks = 0;
+        for (size_t i = 0; i < park.size(); ++i)
+            if (may_drop((long) i)) ++dropped, dropped_bytes += park[i].bytes, dropped_toks += park[i].toks.size();
+        // Never prune or evict when even dropping these and every evictable entry (soft extras included) cannot make room
+        // for the new snapshot (pinned snapshots and the kept prompt checkpoint filling the pool): the park fails and the
+        // snapshots stay (nothing silently lost)
+        if (dup < 0) {
+            size_t evictable = 0;
+            for (size_t i = 0; i < park.size(); ++i) {
+                const Parked& q = park[i];
+                if (!q.pin && q.used != guard && !hard((long) i) && !may_drop((long) i)) evictable += q.bytes;
+            }
+            if (park_used - dropped_bytes - evictable + bytes > park_cap()) {
+                std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens, %.1f MB a card) not parked: the pool cannot fit it beside the snapshots that cannot be evicted\n",
+                             s, npos, (double) bytes / 1e6);
+                return;
+            }
+        }
+        auto log_dropped = [&] {
+            if (dropped)
+                std::fprintf(stderr, "q4e: dropped %d superseded parked snapshots of the conversation (%zu tokens, %.1f MB a card)\n",
+                             dropped, dropped_toks, (double) dropped_bytes / 1e6);
+        };
+        if (dup >= 0) {
+            for (size_t i = park.size(); i-- > 0;) {
+                if (!may_drop((long) i)) continue;
+                const Parked& q = park[i];
+                park_used -= q.bytes;
+                park.erase(park.begin() + (long) i);
+                for (long& k : keep) if ((long) i < k) --k;
+                if ((long) i < dup) --dup;
+            }
+            for (auto it = keep.rbegin(); it != keep.rend(); ++it) park[(size_t) *it].used = ++park_clock;
+            park[(size_t) dup].prompt = at_ckpt;
+            park[(size_t) dup].used = ++park_clock;
+            log_dropped();
+            return;
+        }
         sync();
         if (!park_pool[0] || !park_pool[1]) {   // both cards or neither: a partial pool would be dereferenced later
             uint8_t* tmp[2] = {park_pool[0], park_pool[1]};
@@ -4168,81 +4276,110 @@ struct Engine {
             }
             for (auto& kc : k) park_pool[kc.c] = tmp[kc.c];
         }
-        // Room (11 Dec, two Hermes agents at once: of 9 prompts of the agent with the shorter conversation, 7 were read again
-        // whole, ~35-49 s each, and once the longer one's 128k, 78 s, both thrown out of a pool they fitted in together: first
-        // fit left gaps a growing conversation no longer fit in, its turn parking a little more than the last turn took). When
-        // no gap fits and the room is there in all, the pool is compacted (~0.15 ms a MB moved, a thread a card). When it is
-        // not, out go first the older forms of this very conversation, a parked one that shares at least 90 % of itself with
-        // it (an earlier turn's, which this one goes on from; or a branch that left it near its end), then the oldest. Never a
-        // pinned one, nor the one park_touch has just marked (a prompt goes on from it after this parking). A prompt parked as
-        // read (at_ckpt) is never an older form, only the oldest: when a reply does not come back as it was written (cut at
-        // the thinking budget and sent again with a wrap-up, a tool call written again in another form), the next prompt goes
-        // on from the turn's prompt only, not from the whole conversation
-        auto family = [&](const Parked& q) {
-            if (q.prompt) return false;
-            const size_t m = std::min(q.toks.size(), h.size());
-            const size_t c = (size_t) (std::mismatch(q.toks.begin(), q.toks.begin() + (long) m, h.begin()).first - q.toks.begin());
-            return c * 10 >= q.toks.size() * 9;
+        // Build the new entry's metadata and per-card copy maps before erasing victims: allocations/geo happen before
+        // the drops, so a throw here leaves the parked pool as it was (remaining exception window: fit/compact/copy below)
+        const bool tail_ok = tail_on && npos > 0 &&
+                             (at_ckpt ? (ck_pos == npos && ck_tail_pos == npos) : (s < (int) tail_pos.size() && tail_pos[(size_t) s] == npos));
+        Parked p;
+        p.toks = h, p.geo = geo_upto(s, npos), p.bytes = bytes, p.prompt = at_ckpt, p.tpos = tail_ok ? npos : 0;
+        std::map<const void*, size_t> cko[2], rko[2];
+        for (auto& kc : k) {
+            CK(cudaSetDevice(kc.dev));
+            if (tail_ok) p.tail[kc.c].resize(D);
+            if (at_ckpt) {
+                each_state(kc, [&](float* st, size_t o, size_t) { cko[kc.c][st] = o; });
+                each_ring(kc, [&](void* rp, size_t o, size_t) { rko[kc.c][rp] = o; });
+            }
+        }
+        park.reserve(park.size() + 1);
+        if (dropped)
+            for (size_t i = park.size(); i-- > 0;) {
+                if (!may_drop((long) i)) continue;
+                const Parked& q = park[i];
+                park_used -= q.bytes;
+                park.erase(park.begin() + (long) i);
+                for (long& k : keep) if ((long) i < k) --k;
+                if ((long) i < primary) --primary;
+            }
+        for (auto it = keep.rbegin(); it != keep.rend(); ++it) park[(size_t) *it].used = ++park_clock;   // (primary newest)
+        auto pick_soft = [&]() {   // the oldest kept extra (soft retention); -1: none
+            long o = -1;
+            for (long k : keep) {
+                if (k == primary || (size_t) k >= park.size()) continue;
+                const Parked& q = park[(size_t) k];
+                if (q.pin || q.used == guard) continue;
+                if (o < 0 || q.used < park[(size_t) o].used) o = k;
+            }
+            return o;
         };
-        auto pick = [&](bool fam) {   // the oldest that may go (fam: of the older forms only); -1: none
+        auto pick = [&]() {   // the oldest that may go; -1: none (kept soft extras go first, via pick_soft)
             long o = -1;
             for (size_t i = 0; i < park.size(); ++i)
-                if (!park[i].pin && park[i].used != guard && (!fam || family(park[i])) && (o < 0 || park[i].used < park[(size_t) o].used))
+                if (!park[i].pin && park[i].used != guard && !hard((long) i) &&
+                    (o < 0 || park[i].used < park[(size_t) o].used))
                     o = (long) i;
             return o;
         };
-        size_t off;
-        double cms = -1;
-        while ((off = park_fit(bytes)) == SIZE_MAX) {
-            if (park_used + bytes <= park_cap()) {
-                if (cms >= 0) break;   // (compacted already: cannot be)
-                const auto c0 = std::chrono::steady_clock::now();
-                park_compact();
-                cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
-                continue;
-            }
-            long o = pick(true);
-            if (o < 0) o = pick(false);
-            if (o < 0) break;
-            std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
-                         family(park[(size_t) o]) ? "an older form of the one parked now" : "the oldest");
+        auto evict = [&](long o, const char* why) {
+            std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(), why);
             park_used -= park[(size_t) o].bytes;
             park.erase(park.begin() + o);
-        }
-        if (off == SIZE_MAX) return;
-        Parked p;
-        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt;
-        const bool tail_ok = tail_on && npos > 0 &&
-                             (at_ckpt ? (ck_pos == npos && ck_tail_pos == npos) : (s < (int) tail_pos.size() && tail_pos[(size_t) s] == npos));
-        p.tpos = tail_ok ? npos : 0;
-        for (auto& kc : k) {
-            CK(cudaSetDevice(kc.dev));
-            p.h[kc.c] = park_pool[kc.c] + off;
-            std::map<const void*, size_t> cko, rko;   // at_ckpt: each state's and ring buffer's place in the checkpoint
-            if (at_ckpt) {
-                each_state(kc, [&](float* st, size_t o, size_t) { cko[st] = o; });
-                each_ring(kc, [&](void* p, size_t o, size_t) { rko[p] = o; });
-            }
-            size_t o = 0;
-            each_slot_buf(kc, s, npos, [&](void* src, size_t n, bool state, bool host) {
-                const void* from = src;
-                bool from_dev = false;
-                if (at_ckpt) {
-                    if (state) from = (const void*) (kc.ck + cko.at(src)), from_dev = true;
-                    else if (rko.count(src)) from = (const void*) (kc.ring_ck + rko.at(src)), from_dev = true;
+            keep.erase(std::remove(keep.begin(), keep.end(), o), keep.end());
+            for (long& k : keep) if (o < k) --k;
+            if (primary > o) --primary;
+        };
+        size_t off = SIZE_MAX;
+        double cms = -1;
+        try {
+            while ((off = park_fit(bytes)) == SIZE_MAX) {
+                if (park_used + bytes <= park_cap()) {
+                    if (cms >= 0) break;   // (compacted already: cannot be)
+                    const auto c0 = std::chrono::steady_clock::now();
+                    park_compact();
+                    cms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+                    continue;
                 }
-                if (host && !from_dev) std::memcpy(p.h[kc.c] + o, from, n);   // the cards' writes to it are done (sync above)
-                else CK(cudaMemcpyAsync(p.h[kc.c] + o, from, n, cudaMemcpyDeviceToHost, kc.st));
-                o += n;
-            });
-            if (tail_ok) {
-                p.tail[kc.c].resize(D);
-                CK(cudaMemcpyAsync(p.tail[kc.c].data(), at_ckpt ? kc.tail_ck : kc.tail_h + (size_t) s * D, (size_t) D * 4, cudaMemcpyDeviceToHost, kc.st));
+                long o = pick_soft();
+                if (o >= 0) {
+                    evict(o, "a kept ancestor");
+                    continue;
+                }
+                o = pick();
+                if (o < 0) break;
+                evict(o, "the oldest");
             }
+            if (off == SIZE_MAX) {
+                log_dropped();
+                return;
+            }
+            p.off = off;
+            p.used = ++park_clock;
+            for (auto& kc : k) {
+                CK(cudaSetDevice(kc.dev));
+                p.h[kc.c] = park_pool[kc.c] + off;
+                size_t o = 0;
+                each_slot_buf(kc, s, npos, [&](void* src, size_t n, bool state, bool host) {
+                    const void* from = src;
+                    bool from_dev = false;
+                    if (at_ckpt) {
+                        if (state) from = (const void*) (kc.ck + cko[kc.c].at(src)), from_dev = true;
+                        else if (rko[kc.c].count(src)) from = (const void*) (kc.ring_ck + rko[kc.c].at(src)), from_dev = true;
+                    }
+                    if (host && !from_dev) std::memcpy(p.h[kc.c] + o, from, n);   // the cards' writes to it are done (sync above)
+                    else CK(cudaMemcpyAsync(p.h[kc.c] + o, from, n, cudaMemcpyDeviceToHost, kc.st));
+                    o += n;
+                });
+                if (tail_ok)
+                    CK(cudaMemcpyAsync(p.tail[kc.c].data(), at_ckpt ? kc.tail_ck : kc.tail_h + (size_t) s * D, (size_t) D * 4, cudaMemcpyDeviceToHost, kc.st));
+            }
+            sync();
+            park.push_back(std::move(p));
+            park_used += bytes;   // after push_back: a throw cannot leave park_used overcounting
+        } catch (...) {
+            log_dropped();
+            throw;
         }
-        sync();
-        park_used += bytes;
-        park.push_back(std::move(p));
+        log_dropped();
         char cmp[48] = "";
         if (cms >= 0) std::snprintf(cmp, sizeof cmp, " (the pool compacted: %.0f ms)", cms);
         std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens%s, %.1f MB a card) parked in %.1f ms%s; %zu parked, %.2f GB\n", s, npos,
