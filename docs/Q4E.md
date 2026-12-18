@@ -166,6 +166,52 @@ either layer; only how many drafts stand changes.
 - `Q4E_MTP_BLOB=file` reads the draft layer's bytes from a file of the run alone (for trying one layer against the other
   without rewriting the shard).
 
+## The drafter's KV window
+
+Since 17 Dec 2026 the MTP draft layer attends to a bounded window of the conversation instead of all of it (`Q4E_MTP_WINDOW`,
+default 32,768 positions; `0`: the whole context, as before). It follows the feature briefed as item 2 of Basalt v0.7.3's
+feature list; the upstream implementation was not inspected for this work.
+
+- **Only the drafter is bounded.** The target model's layers keep their full K/V cache and its output stays token for token the
+  same; the ring changes only which positions the MTP layer attends to when it proposes drafts. A query at position `r` sees
+  the last `W / 4` complete blocks (`blo(r) = max(0, (r >> 2) - (W >> 2) + 1)` through `(r + 1) >> 2`), plus the incomplete
+  tail positions `4 * ((r + 1) >> 2) .. r`: `W - 3` to `W` positions depending on `r % 4`, exactly `W` when `r % 4 == 3`. QSA
+  selects its 512 blocks among the window's complete blocks.
+- **Memory and indexing.** The ring is allocated only for the MTP layer: K/V use 2W cells (position `p` mapped to
+  `p & (2W - 1)`), raw keys in mapped host memory use the same 2W cells, and pooled QSA keys use `W / 2` blocks (block `b` mapped
+  to `b & (W / 2 - 1)`). The doubled cells keep a window's later tokens (up to 16 in a window, or a prompt chunk) from overwriting
+  the oldest live positions of the same window. At `W = 32,768` the active ring allocates per card ~35.6 MB K+V and ~4.2 MB
+  pooled keys on the card (~67.1 MB K+V in f16), plus ~16.8 MB raw keys in mapped host memory. A load with the ring active
+  prints `q4e: MTP ring: window 32768 positions (65536 cells, 16384 pooled blocks), ... MB K+V and ... MB pooled keys a card`.
+  K/V and pooled keys stay on the cards in both K/V tiers. `Q4E_MTP_WINDOW=0` restores the full-context MTP cache.
+- **Values and activation.** `0`, or a power of two ≥ 4,096; any other value is rejected at load, even when it is ≥ the
+  context. A valid window at or above the context (`>= MAXPOS`, the build's `Q4E_MAXPOS` default 32,768 overridden by
+  `Q4E_CTX` or serve's `--max-context`) stays linear. The ring is active only when `0 < W < MAXPOS`, drafting is requested
+  with an MTP layer that has the QSA indexer, QSA/attn3 are not off, and the window-graph path is used (`Q4E_WIN != 0`;
+  `q4e serve` also requires graphs, i.e. no `Q4E_GRAPH=0`/`Q4E_PROF=1`). Drafting off or no MTP attention layer leaves the
+  ring off (linear), whether the window is the default or explicit. With drafting on and an MTP attention layer, an
+  explicit `Q4E_MTP_WINDOW` is rejected for a missing indexer or `Q4E_OFF=qsa`/`attn3` (the default just leaves the ring
+  off in those cases), and `Q4E_WIN=0` rejects an otherwise active ring (default or explicit). Because a prompt chunk writes
+  its pooled blocks in one launch, with prompt prefill on `Q4E_PF_CHUNK`
+  must be under `2 × W - 2` (always true at the default 32,768; at 4,096 chunks must be under 8,190).
+- **Prompt reads** skip the MTP layer's chunk work only for chunks whose pairs all fall before the earliest block still needed
+  by the read's end, the device checkpoint saved at a prompt boundary, or the first host checkpoint the read will leave; live
+  chunks overwrite their ring cells in order.
+- **Rewind, checkpoints and parked conversations.** Device and host checkpoints (`Q4E_CKP_LOAD`, `Q4E_CKP_EVERY`) snapshot the
+  MTP ring's K/V, raw and pooled keys along with the recurrent states, and restore them on rewind; the device snapshot adds
+  ~56.6 MB on each card in int8 (~88.1 MB f16) and each host checkpoint the same amount in host memory per card. Parked
+  conversations keep their ring cells (up to 2W K/V cells, min(2W, npos+1) raw cells and W/2 pooled blocks) and are restored on
+  unpark. Position 0, which the MTP cache never writes, is read as zero even when its ring cell holds a later position.
+- **Prompt boundary pair.** Every slot, checkpoint and parked conversation keeps the last target-model residual row; when a
+  prompt reuses a kept prefix and supplies its own next token at position `L`, the MTP pair at `L` (token `ids[L]` plus that
+  residual) is recomputed instead of using the stale pair written for the previous continuation. (That stale boundary pair
+  existed with the linear cache too; the fix applies to both.)
+- **Tests.** `engine-q4e/tests/test_mtp_ring.cu` is a plain nvcc kernel test (built like the ones below) covering the ring
+  kernels at `W = 4,096` in f16 and `Q4E_KV_INT8` modes: raw/pooled key writes across a physical wrap and a chunk boundary,
+  position 0, indexer scores and selection (ties included), attention over dense, sparse, wrapped and multi-token windows,
+  prep cell writes (K and V), and selected multi-slot rows. It does not cover the engine paths above (checkpoints, parking, prompt-reader
+  skipping, boundary-pair recomputation, or `W = 32,768` allocations); those need full-model runs.
+
 ## How the conversations share a window
 
 - **One window, every conversation's rows.** A window holds up to 16 rows: each conversation's next token and its drafts, one
@@ -461,6 +507,7 @@ A trunk can be given as a GGUF (`--native`) plus Strata's native packs:
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_DRAFT_MIN_P` | 0.3 | the MTP draft gate: drafts below this probability stop the chain (0.3 since the 16 Dec IQ3_XXS sweep; was 0.6) |
+| `Q4E_MTP_WINDOW` | 32768 | the MTP draft layer's KV ring window (positions): the drafter attends only to its last W/4 complete blocks plus the incomplete tail (W-3..W positions); `0`: the whole context. 0 or a power of two ≥ 4096 (invalid values are rejected even when ≥ the context); valid values ≥ the context stay linear; active only when 0 < W < MAXPOS, drafting is on with a QSA-indexed MTP layer, QSA/attn3 are on, and the window-graph path is used (`Q4E_WIN != 0`; `q4e serve` also requires graphs). Drafting off or no MTP attention leaves the ring linear for default or explicit values; with drafting on, an explicit active value is rejected for a missing indexer or `Q4E_OFF=qsa`/`attn3`, and `Q4E_WIN=0` rejects any otherwise active ring. Only the drafter is bounded: target answers are unchanged. Uses 2W physical K/V and raw-key cells and W/2 pooled blocks; ring keys and the boundary residual are snapshotted with checkpoints. See [The drafter's KV window](#the-drafters-kv-window) |
 | `Q4E_XCHG=host` | P2P (checked) | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM). Since 11 Dec (#49) the chunked read's copies between the cards take the host path too, and since 13 Dec the MTP layer stays folded into the window there too (the fold's argmax rows go through mapped host memory): the same bits. `Q4E_XCHG=p2p`: card to card even where the check finds it slower than host memory |
 | `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
 | `Q4E_P2P_CHECK=0` | check | skips only the child process's check (13 Dec). Before the engine touches CUDA it forks a process that turns peer access on, runs the 1 MiB test and a ping-pong between the cards card to card and through mapped host memory, each with a time limit. A CUDA error, a crash, a hang (`Q4E_P2P_TIMEOUT`, 45 s), zeros or stores that never arrive leave the engine on host memory with the reason in the log, instead of ending or hanging the load; P2P that works but takes over 1.25x host memory's round trip and 1 us more goes through host memory too. `Q4E_P2P_FAKE=crash\|hang\|zeros\|slow` acts out a failure (tests). Our two P100: ~2-4 s more at load |
@@ -560,8 +607,8 @@ one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install i
 
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation). Unit tests
-`engine-q4e/tests/test_iq_dec32.cu` and `engine-q4e/tests/test_kv_int8.cu` are plain nvcc executables (not part of
-`build.sh`). Build them from the repo root with your CUDA 12.x toolkit and host compiler, for example:
+`engine-q4e/tests/test_iq_dec32.cu`, `engine-q4e/tests/test_kv_int8.cu` and `engine-q4e/tests/test_mtp_ring.cu` are plain
+nvcc executables (not part of `build.sh`). Build them from the repo root with your CUDA 12.x toolkit and host compiler, for example:
 
 ```bash
 CUDA=/path/to/cuda CXX=g++-13   # a CUDA 12.x toolkit and its accepted host compiler

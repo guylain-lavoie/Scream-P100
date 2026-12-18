@@ -2140,6 +2140,7 @@ struct SPtr {
     float *S = nullptr, *conv = nullptr, *ple = nullptr;
     __half *Kc = nullptr, *Vc = nullptr, *Kraw = nullptr, *Kpool = nullptr;
     const int* rtab = nullptr;   // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
+    int ring = 0;                // Q4E_MTP_WINDOW: the draft layer's ring window (0: linear); set for the MTP layer's slots
 };
 __device__ __forceinline__ int mt_pos(const MTab* mt, int t) {
     const int e = mt->re[t];
@@ -2416,6 +2417,24 @@ __global__ void __launch_bounds__(256) k_w_attn2(const float* __restrict__ qkv, 
 // llama.cpp's f16 cache.
 constexpr int QSA_TOP = 512, QSA_PL = 4 * QSA_TOP + 4, IDX_D = 128, IDX_H = 4;
 __device__ __forceinline__ float f16r(float v) { return __half2float(__float2half_rn(v)); }
+// Q4E_MTP_WINDOW: the first live complete block of a token at position r under a ring of ring cells (ring / 4 pooled blocks); 0: linear
+__host__ __device__ __forceinline__ int qsa_blo(int r, int ring) {
+    if (!ring) return 0;
+    const int v = (r >> 2) - (ring >> 2) + 1;
+    return v > 0 ? v : 0;
+}
+// Q4E_MTP_WINDOW: the ring's physical cells: 2 * ring positions and ring / 2 pooled blocks (2 * ring / 4). The doubled cells keep a
+// window's later tokens, written by k_w_attn_prep / k_idx_kp before its attention and indexer run, from overwriting the oldest live
+// positions of the same window (the last ring positions before the window); ring 0: linear, the position / block itself
+__device__ __forceinline__ size_t ring_pos_cell(int p, int ring) {
+    return ring ? ((size_t) p & (size_t) (2 * ring - 1)) : (size_t) p;
+}
+__device__ __forceinline__ size_t ring_blk_cell(int b, int ring) {
+    return ring ? ((size_t) b & (size_t) ((ring >> 1) - 1)) : (size_t) b;
+}
+// k_idx_score_w's grid blocks a ring needs: the live blocks of a window (ring / 4 plus alignment and tokens; +2 covers the worst
+// alignment and T <= 16)
+inline int qsa_ring_tiles(int ring) { return ring ? ((ring >> 2) + 63) / 64 + 2 : 0; }
 // the windows from this position on attend to QSA's selection (a token r with (r + 1) / 4 > QSA_TOP visible blocks); the graphs of
 // shorter windows leave the indexer's q and the selection out (only its keys are kept)
 constexpr int QSA_LONG = 4 * QSA_TOP + 3;
@@ -2492,18 +2511,24 @@ __global__ void __launch_bounds__(128) k_idx_prep(const float* __restrict__ iqr,
 }
 // ik [t][128]: the indexer's k_raw a token, stored (f16) at Kraw; a token that completes a block (position % 4 == 3) makes its pooled
 // key: ((k0 + k1) + k2) + k3 of the f16 raw keys (the window's own from ik, earlier ones from Kraw), times 1/4, rms norm with kn, RoPE
-// at the block's first position, rounded to f16. Blocks (T) of 128. idx_kp_token: one token's block (ik's rows ld apart)
+// at the block's first position, rounded to f16. Blocks (T) of 128. idx_kp_token: one token's block (ik's rows ld apart).
+// ring: Q4E_MTP_WINDOW's window (0: linear): raw key p at cell p & (2 * ring - 1), pooled block b at block b & (ring / 2 - 1)
 __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int ld, const float* __restrict__ kn, int pos0, int t, float base, float eps,
-                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* rt) {
+                                             __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* rt, int ring = 0) {
     const int pos = pos0 + t, i = threadIdx.x;
-    Kraw[(size_t) pos * IDX_D + i] = __float2half_rn(ik[(size_t) t * ld + i]);
+    const size_t rcell = ring_pos_cell(pos, ring);
+    Kraw[rcell * IDX_D + i] = __float2half_rn(ik[(size_t) t * ld + i]);
     if ((pos & 3) != 3) return;
     const int b = pos >> 2;
     float kr[4];
 #pragma unroll
     for (int m = 0; m < 4; ++m) {
         const int p = 4 * b + m;
-        kr[m] = p >= pos0 ? f16r(ik[(size_t) (p - pos0) * ld + i]) : __half2float(Kraw[(size_t) p * IDX_D + i]);
+        // position 0 is never written in the MTP layer's cache (its pairs are at positions 1 ..): it is zero, as in linear memory,
+        // even when a ring's cell 0 was written by position ring
+        kr[m] = p >= pos0 ? f16r(ik[(size_t) (p - pos0) * ld + i])
+                          : (ring && p == 0) ? 0.f
+                                             : __half2float(Kraw[ring_pos_cell(p, ring) * IDX_D + i]);
     }
     const float v = (((kr[0] + kr[1]) + kr[2]) + kr[3]) * 0.25f;
     const float s = block_sum(v * v);
@@ -2518,12 +2543,13 @@ __device__ __forceinline__ void idx_kp_token(const float* __restrict__ ik, int l
         sincosf(th, &sn, &cs);
         r = i < 32 ? tt[i] * cs - tt[i + 32] * sn : tt[i - 32] * sn + tt[i] * cs;
     }
-    Kpool[(size_t) b * IDX_D + i] = __float2half_rn(r);
+    const size_t bcell = ring_blk_cell(b, ring);
+    Kpool[bcell * IDX_D + i] = __float2half_rn(r);
 }
 template <bool MS = false>
 __global__ void __launch_bounds__(128) k_idx_kp(const float* __restrict__ ik, const float* __restrict__ kn, const int* __restrict__ ppos, float base,
                                                 float eps, __half* __restrict__ Kraw, __half* __restrict__ Kpool, const int* __restrict__ pT,
-                                                const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr) {
+                                                const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr, int ring = 0) {
     int t = blockIdx.x;
     if (t >= pT[0]) return;
     int pos0;
@@ -2533,22 +2559,23 @@ __global__ void __launch_bounds__(128) k_idx_kp(const float* __restrict__ ik, co
         ik += (size_t) mt->o[e] * IDX_D, t -= mt->o[e], pos0 = mt->pos[e];
         Kraw = sp[s].Kraw, Kpool = sp[s].Kpool;
         rt = sp[s].rtab;
+        ring = sp[s].ring;
     } else {
         pos0 = ppos[0];
         rt = rot_tab();
     }
-    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool, rt);
+    idx_kp_token(ik, IDX_D, kn, pos0, t, base, eps, Kraw, Kpool, rt, ring);
 }
 // Q4E_OFF=i1 turns it off (7 Dec, I1): the windows' indexer q and keys from one projection (iqk [t][ld]: q 0..511, k 512..639) in one
 // launch: blocks (5, T) of 128, block h < 4 is k_idx_prep's q head h, block 4 k_idx_kp's token (the same code, the same values)
 __global__ void __launch_bounds__(128) k_idx_kpq(const float* __restrict__ iqk, int ld, const float* __restrict__ qn, const float* __restrict__ kn,
                                                  const int* __restrict__ ppos, float base, float eps, float* __restrict__ iq, __half* __restrict__ Kraw,
-                                                 __half* __restrict__ Kpool, const int* __restrict__ pT) {
+                                                 __half* __restrict__ Kpool, const int* __restrict__ pT, int ring = 0) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int pos0 = ppos[0];
     if (blockIdx.x < IDX_H) idx_prep_head(iqk + (size_t) t * ld, qn, pos0 + t, blockIdx.x, base, eps, iq + (size_t) t * IDX_H * IDX_D, rot_tab());
-    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool, rot_tab());
+    else idx_kp_token(iqk + IDX_H * IDX_D, ld, kn, pos0, t, base, eps, Kraw, Kpool, rot_tab(), ring);
 }
 // a block-wide exclusive scan of a flag (1024 threads): returns the flags before this thread, total: all of them
 __device__ __forceinline__ int scan1024(bool f, int* wsum, int& total) {
@@ -2578,13 +2605,15 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     const int r = ppos[0] + t, nv = (r + 1) >> 2;
-    if (nv <= QSA_TOP || (int) blockIdx.x * 64 >= nv) return;
+    if (nv <= QSA_TOP) return;
+    if ((int) blockIdx.x * 64 >= nv) return;
     __shared__ __align__(16) float qs[IDX_H * IDX_D];
     for (int e = threadIdx.x; e < IDX_H * IDX_D; e += blockDim.x) qs[e] = iq[(size_t) t * IDX_H * IDX_D + e];
     __syncthreads();
-    const int j = blockIdx.x * 64 + (threadIdx.x >> 2), h = threadIdx.x & 3;
+    const int j = (int) blockIdx.x * 64 + (threadIdx.x >> 2), h = threadIdx.x & 3;
+    const bool live = j < nv;
     float d = 0.f;
-    if (j < nv) {
+    if (live) {
         const __half* kp = Kpool + (size_t) j * IDX_D;
 #pragma unroll 8
         for (int c = 0; c < IDX_D / 4; ++c) {
@@ -2597,7 +2626,7 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
     float dh[IDX_H];
 #pragma unroll
     for (int i = 0; i < IDX_H; ++i) dh[i] = __shfl_sync(0xffffffffu, d, l0 + i);
-    if (h == 0 && j < nv) {
+    if (h == 0 && live) {
         float score = 0.f;
 #pragma unroll
         for (int i = 0; i < IDX_H; ++i) score += fmaxf(dh[i], 0.f) * 0.08838834764831845f;
@@ -2610,7 +2639,7 @@ __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq,
 template <bool MS = false, bool LP = false>
 __global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ iq, const __half* __restrict__ Kpool, const int* __restrict__ ppos,
                                                      float* __restrict__ sc, int scs, const int* __restrict__ pT, float* __restrict__ gm = nullptr,
-                                                     const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr) {
+                                                     const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr, int ring = 0) {
     int T, r0;
     if constexpr (MS) {   // entry blockIdx.y's rows over its slot's keys
         const int e = blockIdx.y;
@@ -2618,11 +2647,13 @@ __global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ i
         T = mt->r[e], r0 = mt->pos[e];
         iq += (size_t) mt->o[e] * IDX_H * IDX_D, sc += (size_t) mt->o[e] * scs;
         Kpool = sp[mt->slot[e]].Kpool;
+        ring = sp[mt->slot[e]].ring;
     } else {
         T = pT[0], r0 = ppos[0];
     }
     const int nvl = (r0 + T) >> 2;   // the last token's visible blocks
-    if (nvl <= QSA_TOP || (int) blockIdx.x * 64 >= nvl) return;
+    const int tile0 = ring ? (qsa_blo(r0, ring) / 64) : 0;   // the first ring tile (0: linear)
+    if (nvl <= QSA_TOP || (tile0 + (int) blockIdx.x) * 64 >= nvl) return;
     extern __shared__ __align__(16) float qw[];   // [t][IDX_H * IDX_D]
     for (int e = threadIdx.x; e < T * IDX_H * IDX_D; e += blockDim.x) qw[e] = iq[e];
     __syncthreads();
@@ -2631,8 +2662,9 @@ __global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ i
     __shared__ __align__(16) __half ks[64][68];
     // MS: a block takes tiles blockIdx.x, + gridDim.x, .. (a grid of a few blocks an entry: most entries see few tiles); else its own
     // (LP, Q4E_IDX_GRID=n: one conversation's windows over a grid of n blocks the same way, instead of MAXPOS / 256 blocks of
-    // which all past the visible tiles only start and return; each tile's scores are made as before)
-    for (int bx = blockIdx.x;; bx += gridDim.x) {
+    // which all past the visible tiles only start and return; each tile's scores are made as before). ring: the tiles over the
+    // live blocks only, from tile0 to the last token's visible blocks, one pass a block (the grid covers them)
+    for (int bx = blockIdx.x + tile0;; bx += gridDim.x) {
     const int j = bx * 64 + (threadIdx.x >> 2), h = threadIdx.x & 3;
     float d[TMAX];
 #pragma unroll
@@ -2643,7 +2675,8 @@ __global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ i
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
             const int e = threadIdx.x + 256 * u, row = e >> 4, part = e & 15, jr = bx * 64 + row;
-            const uint2 v = jr < nvl ? __ldg((const uint2*) (Kpool + (size_t) jr * IDX_D + 64 * hf + 4 * part)) : make_uint2(0u, 0u);
+            const uint2 v = jr < nvl ? __ldg((const uint2*) (Kpool + ring_blk_cell(jr, ring) * IDX_D + 64 * hf + 4 * part))
+                                     : make_uint2(0u, 0u);
             *(uint2*) &ks[row][4 * part] = v;
         }
         __syncthreads();
@@ -2675,7 +2708,8 @@ __global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ i
 #pragma unroll
         for (int i = 0; i < IDX_H; ++i) dh[i] = __shfl_sync(0xffffffffu, d[t], l0 + i);
         const int nv = (r0 + t + 1) >> 2;
-        if (h == 0 && j < nv && nv > QSA_TOP) {
+        const bool live = j < nv && (!ring || j >= qsa_blo(r0 + t, ring));
+        if (h == 0 && live && nv > QSA_TOP) {
             float score = 0.f;
 #pragma unroll
             for (int i = 0; i < IDX_H; ++i) score += fmaxf(dh[i], 0.f) * 0.08838834764831845f;
@@ -2691,7 +2725,7 @@ __global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ i
             gm[(size_t) (e >> 2) * gms + bx * 4 + (e & 3)] = v < 0 ? -1.f : __int_as_float(v);
         }
     }
-    if (!(MS || LP) || (bx + (int) gridDim.x) * 64 >= nvl) break;
+    if (ring || !(MS || LP) || (bx + (int) gridDim.x) * 64 >= nvl) break;
     }
 }
 // Q4E_ON=scorep (7 Dec; on by default since 8 Dec): k_idx_score_w's scores (and group maxima) for windows of exactly TT tokens,
@@ -2875,7 +2909,7 @@ inline bool idx_score_p(int T, const float* iq, const __half* Kpool, const int* 
 template <bool MS = false>
 __global__ void __launch_bounds__(1024) k_idx_sel(const float* __restrict__ sc, int scs, const int* __restrict__ ppos, int* __restrict__ pl,
                                                   int* __restrict__ pln, const int* __restrict__ pT, int toff = 0, int deep = 0,
-                                                  const MTab* __restrict__ mt = nullptr, int from = 0) {
+                                                  const MTab* __restrict__ mt = nullptr, int from = 0, int ring = 0) {
     const int t = blockIdx.x;
     if (t >= pT[0]) return;
     const int r = MS ? mt_pos(mt, t) : ppos[0] + toff + t, nv = (r + 1) >> 2;   // toff: the tokens before this launch's (the read's parts)
@@ -2885,6 +2919,9 @@ __global__ void __launch_bounds__(1024) k_idx_sel(const float* __restrict__ sc, 
         if (threadIdx.x == 0) pln[t] = 0;
         return;
     }
+    // ring: the live complete blocks are blo .. nv - 1 (QSA_TOP selected among them); their positions are still 4 j + m
+    const int blo = qsa_blo(r, ring), nc = nv - blo;
+    if (ring) Q4E_ASSERT(nc > QSA_TOP, "q4e chk: k_idx_sel ring r %d: %d live blocks\n", r, nc);
     __shared__ int wh[32][256];
     __shared__ int wsum[64];
     __shared__ unsigned pfx_s;
@@ -2897,8 +2934,8 @@ __global__ void __launch_bounds__(1024) k_idx_sel(const float* __restrict__ sc, 
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int e = threadIdx.x; e < 32 * 256; e += blockDim.x) (&wh[0][0])[e] = 0;
         __syncthreads();
-        for (int j = threadIdx.x; j < nv; j += blockDim.x) {
-            const unsigned u = __float_as_uint(st[j]);
+        for (int i = threadIdx.x; i < nc; i += blockDim.x) {
+            const unsigned u = __float_as_uint(st[blo + i]);
             if ((u & mask) == prefix) atomicAdd(&wh[warp][(u >> shift) & 255], 1);
         }
         __syncthreads();
@@ -2938,10 +2975,11 @@ __global__ void __launch_bounds__(1024) k_idx_sel(const float* __restrict__ sc, 
     // the taken blocks in block order: every key above the threshold, and the first kth equal to it
     int run_eq = 0, run_sel = 0;
     int* out = pl + (size_t) t * QSA_PL;
-    for (int base = 0; base < nv; base += blockDim.x) {
+    for (int base = blo; base < nv; base += blockDim.x) {
         const int j = base + threadIdx.x;
-        const unsigned u = j < nv ? __float_as_uint(st[j]) : 0u;
-        const bool eq = j < nv && u == prefix, gt = j < nv && u > prefix;
+        const bool in = j < nv;
+        const unsigned u = in ? __float_as_uint(st[j]) : 0u;
+        const bool eq = in && u == prefix, gt = in && u > prefix;
         int teq;
         const int eqr = run_eq + scan1024(eq, wsum, teq);
         const bool take = gt || (eq && eqr < kth);
@@ -3549,6 +3587,11 @@ struct KvTier {
     // Q4E_ON=kvrows (6 Dec; a window's own copy of the tier, never the layer's): [TMAX][plstride], k_kv_fill leaves every entry of the
     // window's lists resolved for k_w_attn3, r >= 0: row r of the card's, else position ~r in host memory
     int* rl = nullptr;
+    // Q4E_MTP_WINDOW: the MTP draft layer's K/V and QSA keys in a ring over its last ring positions (power of two, 0: linear, the
+    // whole context); positions map to 2 * ring physical cells (ring_pos_cell), pooled blocks to ring / 2 blocks (ring_blk_cell),
+    // and the layer attends to the last ring / 4 complete blocks plus its incomplete tail (ring - 3 .. ring positions depending on
+    // the query's r % 4; exactly ring when r % 4 == 3)
+    int ring = 0;
 };
 // the cache as the identity: block b in slot b for b < cb, the rest in host memory, every slot unreferenced, the hand at slot 0, idn 1
 // (the rows of the slots must be host memory's already, or be written before they are read)
@@ -3567,6 +3610,8 @@ __device__ __forceinline__ const uint8_t* kv_at(const __half* c, const __half* h
     Q4E_ASSERT(s >= -2 && s < (1 << 20), "q4e chk: kv_at position %d slot %d\n", p, s);
     return s >= 0 ? kv_row(c, (size_t) s * 4 + (p & 3)) : kv_row(h, (size_t) p);
 }
+// Q4E_MTP_WINDOW: a ring position's cell (2 * ring cells); ring 0: linear, p
+__device__ __forceinline__ size_t kv_pos_cell(int p, int ring) { return ring_pos_cell(p, ring); }
 // slot s of the cache for block b (its old block, if any, falls back to host memory); one thread. Slots of the blocks blo .. bhi
 // are passed over: a window's block that still had a slot (from before, kept by k_kv_claim) would otherwise lose it to one of the
 // window's own new blocks when its slot is the next in line (5 Dec: K/V written to slot -1 on reading over the end of the
@@ -3765,14 +3810,16 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     Q4E_CHECK(!(KH && c_kv8), "q4e chk: k_w_attn3<true> with int8 K/V (f16 staging would round the dequantized values)\n");
-    int pos;
+    int pos, ring;
     if constexpr (MS) {   // the row's slot's K / V (slot 0's in two tiers when it has them)
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
         if (s != 0) kt = KvTier{};
+        ring = sp[s].ring;
     } else {
         pos = ppos[0] + t;
+        ring = kt.ring;
     }
     const int h = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool sparse = pl && pln[t] > 0;
@@ -3819,8 +3866,11 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
                 kr[u] = j < jn ? kv_ld4(kv_at(K, kt.Kh, bt, p), d4) : make_float4(0.f, 0.f, 0.f, 0.f);
                 vr[u] = j < jn ? kv_ld4(kv_at(V, kt.Vh, bt, p), d4) : make_float4(0.f, 0.f, 0.f, 0.f);
             } else {
-                kr[u] = j < jn ? kv_ld4(kv_row(K, (size_t) p), d4) : make_float4(0.f, 0.f, 0.f, 0.f);
-                vr[u] = j < jn ? kv_ld4(kv_row(V, (size_t) p), d4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                const size_t cell = kv_pos_cell(p, ring);
+                // position 0 is never written in the MTP layer's cache: zero, even when a ring's cell 0 holds a later position
+                const bool ld = j < jn && !(ring && p == 0);
+                kr[u] = ld ? kv_ld4(kv_row(K, cell), d4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                vr[u] = ld ? kv_ld4(kv_row(V, cell), d4) : make_float4(0.f, 0.f, 0.f, 0.f);
             }
         }
         __syncthreads();
@@ -3896,14 +3946,16 @@ __global__ void __launch_bounds__(256, F ? 1 : 2) k_w_attn3p(const float* __rest
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     Q4E_CHECK(!(!F && c_kv8), "q4e chk: k_w_attn3p<false> with int8 K/V (f16 staging would round the dequantized values)\n");
-    int pos;
+    int pos, ring;
     if constexpr (MS) {
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
         if (s != 0) kt = KvTier{};
+        ring = sp[s].ring;
     } else {
         pos = ppos[0] + t;
+        ring = kt.ring;
     }
     const int h = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const bool sparse = pl && pln[t] > 0;
@@ -3946,7 +3998,9 @@ __global__ void __launch_bounds__(256, F ? 1 : 2) k_w_attn3p(const float* __rest
                 kr[u] = kv_ld4p<false>(kv_at(K, kt.Kh, bt, p), d4);
                 vr[u] = kv_ld4p<false>(kv_at(V, kt.Vh, bt, p), d4);
             } else {
-                kr[u] = kv_ld4p<true>(kv_row(K, (size_t) p), d4), vr[u] = kv_ld4p<true>(kv_row(V, (size_t) p), d4);
+                if (ring && p == 0) continue;
+                const size_t cell = kv_pos_cell(p, ring);
+                kr[u] = kv_ld4p<true>(kv_row(K, cell), d4), vr[u] = kv_ld4p<true>(kv_row(V, cell), d4);
             }
         }
     };
@@ -4093,7 +4147,7 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
                               KvTier kt = KvTier{}, const MTab* __restrict__ mt = nullptr, const SPtr* __restrict__ sp = nullptr) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
-    int pos;
+    int pos, ring;
     const int* rt;
     if constexpr (MS) {   // the row's slot's K / V (slot 0's in two tiers when it has them)
         const int e = mt->re[t], s = mt->slot[e];
@@ -4101,9 +4155,11 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
         K = sp[s].Kc, V = sp[s].Vc;
         if (s != 0) kt = KvTier{};
         rt = sp[s].rtab;
+        ring = sp[s].ring;
     } else {
         pos = ppos[0] + t;
         rt = rot_tab();
+        ring = kt.ring;
     }
     const int i = threadIdx.x;
     const bool isk = blockIdx.x == 8;
@@ -4125,7 +4181,7 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
     }
     if (isk) {   // in two tiers: host memory and the block's slot (k_kv_claim gave it one)
         if (c_kv8) {
-            size_t card_row = (size_t) pos;
+            size_t card_row = kv_pos_cell(pos, ring);
             uint8_t* kh = nullptr;
             uint8_t* vh = nullptr;
             if (kt.bt) {
@@ -4137,7 +4193,7 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
             kv_q8_store(kv_row(K, card_row), kv_row(V, card_row), kh, vh, i, r, row[8 * 512 + 256 + i]);
         } else {
             const __half kv = __float2half_rn(r), vv = __float2half_rn(row[8 * 512 + 256 + i]);
-            size_t o = (size_t) pos * 256 + i;
+            size_t o = kv_pos_cell(pos, ring) * 256 + i;
             if (kt.bt) {
                 kt.Kh[o] = kv, kt.Vh[o] = vv;
                 Q4E_ASSERT(kt.bt[pos >> 2] >= 0 && kt.bt[pos >> 2] < kt.cb, "q4e chk: attn_prep position %d slot %d of %d\n", pos, kt.bt[pos >> 2],

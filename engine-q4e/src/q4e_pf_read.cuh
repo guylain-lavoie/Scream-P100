@@ -419,7 +419,7 @@ struct Chunk {
     // QSA's keys for every token (k_idx_kp: raw f16 keys, a completed block's pooled key) from mixed (f32), at *ppos
     static void idx_keys(Bufs& b, const Layer& L, int T, const int* ppos) {
         sgemm(L.idx_k, IDX_D, N, b.mixed, N, T, b.ik, IDX_D, b.st);
-        k_idx_kp<<<T, IDX_D, 0, b.st>>>(b.ik, L.idx_kn, ppos, ROPE_BASE, EPS, L.Kraw, L.Kpool, b.dT);
+        k_idx_kp<<<T, IDX_D, 0, b.st>>>(b.ik, L.idx_kn, ppos, ROPE_BASE, EPS, L.Kraw, L.Kpool, b.dT, nullptr, nullptr, L.kt.ring);
     }
     // the tokens before QSA_LONG: causal over the cache and the chunk (k_pf_attn); from QSA_LONG on: the indexer's q, the block
     // scores, the selection (k_idx_sel's rules) and k_w_attn3 over the selected positions
@@ -1019,8 +1019,11 @@ struct Reader {
         return v;
     }
     // tokens toks[0..T) at positions pos0.. (with mtp: toks[T] is the next token); its end recorded in fin[set]
-    void chunk(const int* toks, int T, int pos0) {
+    void chunk(const int* toks, int T, int pos0, int mtp_keep_b = 0) {
         const int s = nchunk++ & 1;
+        // Q4E_MTP_WINDOW: a ring chunk whose pairs' blocks are all older than the first live block of the read's end writes nothing
+        // the drafter will read (the chunks run in order; the kept blocks overwrite the ring's old cells)
+        const bool mtp_here = mtp && !(en.mtp_ring && (((pos0 + T) >> 2) < mtp_keep_b));
         if (cp_on[s])
             for (int c = 0; c < 2; ++c) CK(cudaEventSynchronize(cp[s][c]));
         kid = kid && pos0 + T + 1 <= en.kv_cache;   // (the MTP layer's rows one further; a chunk past the cache ends the identity)
@@ -1029,7 +1032,7 @@ struct Reader {
             en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
             en.ple_rows(toks[t], h_pemb[s] + (size_t) t * N);
             en.hist.push_back(toks[t]);
-            if (mtp) en.emb_row(toks[t + 1], pos0 + t + 1, h_memb[s] + (size_t) t * N);
+            if (mtp_here) en.emb_row(toks[t + 1], pos0 + t + 1, h_memb[s] + (size_t) t * N);
         }
         const int nh = T >= 128 ? 2 : 1;   // short chunks in one piece: their exchanges are small, the halves' launches are not
         hlen[0] = nh == 2 ? (T / 2 + 3) / 4 * 4 : T;
@@ -1041,7 +1044,7 @@ struct Reader {
                 bb.set_chunk(hlen[h], pos0 + t0, s);
                 CK(cudaMemcpyAsync(bb.emb, h_emb[s] + (size_t) t0 * N, (size_t) hlen[h] * N * 4, cudaMemcpyHostToDevice, bb.st));
                 CK(cudaMemcpyAsync(bb.pemb, h_pemb[s] + (size_t) t0 * N, (size_t) hlen[h] * N * 4, cudaMemcpyHostToDevice, bb.st));
-                if (mtp) CK(cudaMemcpyAsync(bb.memb, h_memb[s] + (size_t) t0 * N, (size_t) hlen[h] * N * 4, cudaMemcpyHostToDevice, bb.st));
+                if (mtp_here) CK(cudaMemcpyAsync(bb.memb, h_memb[s] + (size_t) t0 * N, (size_t) hlen[h] * N * 4, cudaMemcpyHostToDevice, bb.st));
                 k_w_init<<<dim3(D / 256, hlen[h]), 256, 0, bb.st>>>(bb.emb, bb.res, bb.sqp, bb.dT);
             }
             CK(cudaEventRecord(cp[s][c], en.k[c].st));
@@ -1188,10 +1191,30 @@ struct Reader {
             if (!hs) take(h, hlen[h]);
             else {
                 take_own(h, hlen[h]);
-                if (mtp) res_own(h, hlen[h]);
+                if (mtp_here) res_own(h, hlen[h]);
             }
         }
-        if (mtp)
+        if (en.tail_on && hs && !mtp_here) {
+            // the last row (of the last half) belongs to card 1's own rows: card 0 takes that one row for the tail snapshot
+            const int hl = nh - 1, Tl = hlen[hl];
+            CK(cudaSetDevice(en.k[1].dev));
+            CK(cudaEventRecord(M[1][hl], en.k[1].st));
+            CK(cudaSetDevice(en.k[0].dev));
+            CK(cudaStreamWaitEvent(en.k[0].st, M[1][hl], 0));
+            CK(cudaMemcpyPeerAsync(b[0][hl].res + (size_t) (Tl - 1) * D, en.k[0].dev, b[1][hl].res + (size_t) (Tl - 1) * D,
+                                   en.k[1].dev, (size_t) D * 4, en.k[0].st));
+            // card 1's stream (its tail capture and the next chunk's k_w_init) must wait for the copy: otherwise the next
+            // chunk can overwrite b[1][hl].res while card 0 is still reading that row (res_own does this when mtp_here)
+            CK(cudaEventRecord(M[0][hl], en.k[0].st));
+            CK(cudaSetDevice(en.k[1].dev));
+            CK(cudaStreamWaitEvent(en.k[1].st, M[0][hl], 0));
+        }
+        if (en.tail_on) {
+            const int hl = nh - 1, Tl = hlen[hl];
+            const float* src[2] = {b[0][hl].res + (size_t) (Tl - 1) * D, b[1][hl].res + (size_t) (Tl - 1) * D};
+            en.set_tail(0, src, pos0 + T);
+        }
+        if (mtp_here)
             for (int h = 0; h < nh; ++h)
                 for (int c = 0; c < 2; ++c) {
                     CK(cudaSetDevice(en.k[c].dev));
@@ -1209,6 +1232,21 @@ struct Reader {
         if ((int) en.hist.size() != pos0) throw std::runtime_error("q4e-pf: the prompt does not start at the conversation's end");
         if (pos0 + n + 1 > MAXPOS) throw std::runtime_error("q4e-pf: past the KV's positions");
         ReadPower::Hold power_hold(n);   // Q4E_READ_POWER: the higher limit while a long read runs
+        // Q4E_MTP_WINDOW: the chunks' pairs end at pos0 + n (the history after the read; a checkpoint saved there and the boundary
+        // pair recomputed at a resumed position read its blocks). The draft layer's ring only needs the chunks' pairs in its
+        // complete blocks from there on, and from the first host checkpoint the read will leave (Q4E_CKP_EVERY) on: a request
+        // that resumes from one of those may go on with a shorter suffix and read the old pairs before it
+        int mtp_keep_b = 0;
+        if (mtp && en.mtp_ring) {
+            auto blo = [&](int r) { return std::max(0, (r >> 2) - (en.mtp_ring >> 2) + 1); };
+            int kb = blo(pos0 + n);
+            const int ce = Engine::ckp_every();
+            if (ce > 0) {
+                const long long m = ((long long) pos0 / ce + 1) * ce;
+                if (m <= (long long) pos0 + n) kb = std::min(kb, blo((int) m));
+            }
+            mtp_keep_b = kb;
+        }
         // the read's attention over the identity's rows only with Q4E_PF_KID=1 (6 Dec: QSA's attention at 36k took 86.2 us a token
         // that way against 75.2 over the staged segments); the windows read them either way
         static const bool kid_on = [] { const char* e = std::getenv("Q4E_PF_KID"); return e && std::string(e) == "1"; }();
@@ -1243,7 +1281,7 @@ struct Reader {
         int prev = -1, ps = 0;   // the chunk before: its end (tokens), its set
         for (int i = 0; i < n;) {
             const int T = std::min(TM, n - i), s = nchunk & 1;
-            chunk(ids + i, T, pos0 + i);
+            chunk(ids + i, T, pos0 + i, mtp_keep_b);
             const int ce = Engine::ckp_every();   // a host checkpoint at the chunk that crosses a multiple of ce positions
             if (ce > 0 && (pos0 + i + T) / ce > (pos0 + i) / ce) en.save_hckpt();
             collect();

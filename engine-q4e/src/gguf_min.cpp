@@ -528,7 +528,7 @@ void GgufMin::load_mtp_pack(const std::string& dir) {
         x.nbytes = nbytes;
         tensors_[name] = x;
     };
-    struct MtpMap { const char* src; const char* dst; int conv; };
+    struct MtpMap { const char* src; const char* dst; int conv; bool optional = false; };
     static const MtpMap mtp_map[] = {
         {"pre_fc_norm_embedding.weight", "nextn.enorm.weight", 0},
         {"pre_fc_norm_hidden.weight", "nextn.hnorm.weight", 0},
@@ -542,6 +542,11 @@ void GgufMin::load_mtp_pack(const std::string& dir) {
         {"self_attn.o_proj.weight", "attn_output.weight", 0},
         {"self_attn.q_norm.weight", "attn_q_norm.weight", 0},
         {"self_attn.k_norm.weight", "attn_k_norm.weight", 0},
+        // optional QSA indexer of the MTP layer (GGUF blk.40.indexer.*; older packs lack these and draft densely)
+        {"indexer.q_proj.weight", "indexer.q_proj.weight", 0, true},
+        {"indexer.k_proj.weight", "indexer.k_proj.weight", 0, true},
+        {"indexer.q_norm.weight", "indexer.q_norm.weight", 0, true},
+        {"indexer.k_norm.weight", "indexer.k_norm.weight", 0, true},
         {"mlp_hyper_connection.hc_norm.weight", "hc_ffn_norm.weight", 0},
         {"mlp_hyper_connection.input_mix_weight_down.weight", "hc_ffn_down.weight", 0},
         {"mlp_hyper_connection.block_inject_weight.weight", "hc_ffn_inject.weight", 0},
@@ -560,7 +565,10 @@ void GgufMin::load_mtp_pack(const std::string& dir) {
     };
     for (const auto& mm : mtp_map) {
         auto it = dent.find(mm.src);
-        if (it == dent.end()) throw std::runtime_error(std::string("gguf_min: MTP pack lacks ") + mm.src);
+        if (it == dent.end()) {
+            if (mm.optional) continue;
+            throw std::runtime_error(std::string("gguf_min: MTP pack lacks ") + mm.src);
+        }
         const Entry& e = it->second;
         check_entry(mm.src, e);
         const uint32_t kt = kind_type(e.kind);
