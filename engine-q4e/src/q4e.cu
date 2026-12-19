@@ -4066,6 +4066,7 @@ struct Engine {
         uint8_t* h[2] = {};
         size_t off = 0, bytes = 0;   // its place in the pools, its size (a card's)
         long used = 0;               // the last park or bring back (the oldest goes first)
+        long conv = 0;               // its conversation (exact-prefix chain; Q4E_PARK_MAX_CONV)
         bool pin = false;            // never thrown out to make room (a decoding conversation parked for a moment)
         bool prompt = false;         // a prompt as read (park_slot at_ckpt), not a whole conversation
         std::vector<float> tail[2];  // the target residual tail row (at tpos - 1), a card
@@ -4075,6 +4076,8 @@ struct Engine {
     uint8_t* park_pool[2] = {};
     size_t park_used = 0;
     long park_clock = 0;
+    long park_next_conv = 1;
+    std::map<long, std::vector<int>> park_convs;   // conversation id -> shortest exact-prefix snapshot ever parked for it (survives trimming)
     long park_guard = -1;   // the used stamp of the parked conversation park_touch marked: the next park_slot does not throw it out
     // --conversation-cache-mib (serve_main sets it from the args before the first park_cap()): q4e's conversation cache IS the
     // park pool, so a flag above 0 sets its budget. The templates pass 0 ("not given": the flag used to be ignored, and a 0
@@ -4091,6 +4094,16 @@ struct Engine {
             }
             return (size_t) (cache_flag_mib > 0 ? cache_flag_mib : 4000) << 20;
         }();
+        return v;
+    }
+    // Q4E_PARK_MAX_CONV, validated at startup (serve_main calls this before loading) rather than at the first park
+    static int park_max_conv() {
+        static const int v = env_int("Q4E_PARK_MAX_CONV", 0, 0, 1 << 20);   // 0: keep as many as fit (LRU by bytes)
+        return v;
+    }
+    // Q4E_PARK_MAX_SNAP, validated at startup the same way: most snapshots kept for one conversation (0: unlimited)
+    static int park_max_snap() {
+        static const int v = env_int("Q4E_PARK_MAX_SNAP", 0, 0, 1 << 20);
         return v;
     }
     // the first gap of bytes in the pools (SIZE_MAX: none)
@@ -4144,6 +4157,8 @@ struct Engine {
         // Validate the knobs before consuming the guard: a malformed value throws without disarming park_guard.
         static const int pmin = env_int("Q4E_PARK_MIN", 256, 0, MAXPOS);
         static const size_t extra_budget = (size_t) env_int("Q4E_PARK_EXTRA_MIB", 384, 0, 4096) * 1024 * 1024;
+        static const int max_conv = park_max_conv();
+        static const int max_snap = park_max_snap();
         const long guard = park_guard;   // (one park_slot only, whatever it does)
         park_guard = -1;
         if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
@@ -4174,19 +4189,61 @@ struct Engine {
             const size_t m = std::min(q.toks.size(), h.size());
             return (size_t) (std::mismatch(q.toks.begin(), q.toks.begin() + (long) m, h.begin()).first - q.toks.begin());
         };
-        // A snapshot is superseded only by an exact prefix extension (non-empty q, q.toks is a prefix of h). No fuzzy
-        // similarity: distinct conversations sharing a preamble/branch are not erased early (they stay until pool pressure);
-        // a shorter snapshot never erases a longer one (h.size() >= q.toks.size())
+        // Q4E_PARK_MAX_CONV: a snapshot's conversation is its exact-prefix chain. park_convs keeps each conversation's
+        // shortest parked prefix, so the chain survives trimming (a branch still joins after its linking ancestor was
+        // evicted). h extending a root joins the conversation with the longest matching root; a shorter retry checkpoint
+        // h joins a single conversation whose root it is a prefix of (if it is a prefix of several roots it is ambiguous:
+        // a new conversation, never merging the others). Distinct conversations sharing only a preamble stay separate.
+        auto is_prefix = [](const std::vector<int>& a, const std::vector<int>& b) {
+            return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
+        };
+        long hconv = 0;
+        bool hconv_new = false;
+        bool root_shorter = false;
+        if (dup >= 0) {
+            hconv = park[(size_t) dup].conv;
+            if (!hconv) park[(size_t) dup].conv = hconv = park_next_conv++;
+            if (park_convs.find(hconv) == park_convs.end()) park_convs[hconv] = h;
+        } else {
+            long best = -1;
+            size_t best_len = 0;
+            long rev = -1;
+            int rev_n = 0;
+            for (const auto& kv : park_convs) {
+                const std::vector<int>& root = kv.second;
+                if (h.empty() || root.empty()) continue;
+                if (is_prefix(root, h)) {
+                    if (best < 0 || root.size() > best_len || (root.size() == best_len && kv.first < best))
+                        best = kv.first, best_len = root.size();
+                } else if (h.size() < root.size() && is_prefix(h, root)) {
+                    ++rev_n;
+                    rev = kv.first;
+                }
+            }
+            if (best >= 0) {
+                hconv = best;
+            } else if (rev_n == 1) {
+                hconv = rev, root_shorter = true;
+            } else {
+                hconv = park_next_conv++;   // reserved now so a failed park never reuses the id
+                hconv_new = true;
+            }
+        }
+        // A snapshot is superseded only by an exact prefix extension (non-empty q, q.toks is a prefix of h) in the same
+        // conversation. No fuzzy similarity: distinct conversations sharing a preamble/branch are not erased early (they stay
+        // until pool pressure); a shorter snapshot never erases a longer one (h.size() >= q.toks.size())
         auto lineage = [&](const Parked& q) {
-            return !q.toks.empty() && q.toks.size() <= h.size() && common(q) == q.toks.size();
+            return q.conv == hconv && !q.toks.empty() && q.toks.size() <= h.size() && common(q) == q.toks.size();
         };
         // (17 Dec: the 12 GiB pool filled with ~34 snapshots of 3 conversations, older forms and prompt checkpoints piling up
         // until parking evicted one and compacted ~12 GB, ~2 s a park). A newer snapshot of a conversation drops its exact
         // prefix ancestors at once. It keeps one primary prompt checkpoint (longest, newest) as a hard-protected snapshot
-        // and, as best-effort soft retention within Q4E_PARK_EXTRA_MIB a card, extra prompt checkpoints first and old full
-        // bases only if they fit what is left (full bases larger than the leftover budget are dropped); 100k-token prompts
-        // are not parked at_ckpt anyway (Q4E_PARK_PROMPT_MAX). Soft extras use idle headroom: under pool pressure they are
-        // evicted before unrelated snapshots and the primary. Pinned/guard entries stay.
+        // against supersession drops and byte-pressure eviction (Q4E_PARK_MAX_SNAP trim can still evict it as an ordinary
+        // snapshot) and, as best-effort soft retention within Q4E_PARK_EXTRA_MIB a card, extra prompt checkpoints first and
+        // old full bases only if they fit what is left (full bases larger than the leftover budget are dropped); 100k-token
+        // prompts are not parked at_ckpt anyway (Q4E_PARK_PROMPT_MAX). Soft extras use idle headroom: under pool pressure
+        // they are evicted before unrelated snapshots and the primary (the max-snap trim may also count them). Pinned/guard
+        // entries stay. Extras count toward Q4E_PARK_MAX_SNAP.
         // (Earlier: one prompt checkpoint per lineage left CP1 lost when CP2, CP3 parked; an ancestor CP1 is needed by a retry
         // going back to P1. The extra budget keeps the recent chain without retaining every turn's full prompt forever.)
         std::vector<long> keep;
@@ -4231,13 +4288,45 @@ struct Engine {
         for (size_t i = 0; i < park.size(); ++i)
             if (may_drop((long) i)) ++dropped, dropped_bytes += park[i].bytes, dropped_toks += park[i].toks.size();
         // Never prune or evict when even dropping these and every evictable entry (soft extras included) cannot make room
-        // for the new snapshot (pinned snapshots and the kept prompt checkpoint filling the pool): the park fails and the
-        // snapshots stay (nothing silently lost)
+        // for the new snapshot (pinned snapshots and the retained prompt checkpoint filling the pool): the park fails and the
+        // snapshots stay. With Q4E_PARK_MAX_SNAP the trim below can also evict the primary when the quota forces it; count
+        // its bytes here only when the simulated trim would actually pick it.
         if (dup < 0) {
             size_t evictable = 0;
             for (size_t i = 0; i < park.size(); ++i) {
                 const Parked& q = park[i];
                 if (!q.pin && q.used != guard && !hard((long) i) && !may_drop((long) i)) evictable += q.bytes;
+            }
+            if (max_snap > 0 && primary >= 0) {
+                long in_conv = 0;
+                std::vector<long> cand;
+                for (size_t i = 0; i < park.size(); ++i) {
+                    if (may_drop((long) i)) continue;
+                    const Parked& q = park[i];
+                    if (q.conv != hconv) continue;
+                    ++in_conv;
+                    if (!q.pin && q.used != guard) cand.push_back((long) i);
+                }
+                const long need = in_conv + 1 - (long) max_snap;
+                if (need > 0) {
+                    auto sim_used = [&](long i) -> long long {
+                        const long long base = 1000000000000LL;   // keep restamps below make all kept newer than non-kept
+                        for (size_t k = 0; k < keep.size(); ++k)
+                            if (keep[k] == i) return base + (long long) (keep.size() - k);   // primary (first) newest
+                        return park[(size_t) i].used;
+                    };
+                    std::sort(cand.begin(), cand.end(), [&](long a, long b) {
+                        const Parked& A = park[(size_t) a], &B = park[(size_t) b];
+                        const int ra = A.prompt == at_ckpt ? 1 : 0, rb = B.prompt == at_ckpt ? 1 : 0;
+                        if (ra != rb) return ra > rb;
+                        return sim_used(a) < sim_used(b);
+                    });
+                    for (size_t k = 0; k < cand.size() && (long) k < need; ++k)
+                        if (cand[k] == primary) {
+                            evictable += park[(size_t) primary].bytes;
+                            break;
+                        }
+                }
             }
             if (park_used - dropped_bytes - evictable + bytes > park_cap()) {
                 std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens, %.1f MB a card) not parked: the pool cannot fit it beside the snapshots that cannot be evicted\n",
@@ -4250,6 +4339,84 @@ struct Engine {
                 std::fprintf(stderr, "q4e: dropped %d superseded parked snapshots of the conversation (%zu tokens, %.1f MB a card)\n",
                              dropped, dropped_toks, (double) dropped_bytes / 1e6);
         };
+        auto evict = [&](long o, const char* why) {
+            std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(), why);
+            const long c = park[(size_t) o].conv;
+            park_used -= park[(size_t) o].bytes;
+            park.erase(park.begin() + o);
+            keep.erase(std::remove(keep.begin(), keep.end(), o), keep.end());
+            for (long& k : keep) if (o < k) --k;
+            if (primary == o) primary = -1;
+            else if (primary > o) --primary;
+            if (dup == o) dup = -1;
+            else if (dup > o) --dup;
+            if (c && c != hconv) {
+                bool left = false;
+                for (const Parked& q : park)
+                    if (q.conv == c) { left = true; break; }
+                if (!left) park_convs.erase(c);
+            }
+        };
+        // Q4E_PARK_MAX_SNAP: keep at most max_snap snapshots (prompt checkpoints and branches included) of hconv.
+        // `room` is how many new snapshots the caller is about to add (1 for a new park, 0 for a duplicate refresh),
+        // and index `protect` (the duplicate, or -1) stays. A new prompt checkpoint evicts old prompt checkpoints first
+        // (keeping full snapshots it can resume from) and a new full snapshot evicts old full snapshots first; within a
+        // kind the least recently used goes first. Pinned and guarded snapshots are never dropped; if they fill the
+        // quota, the cap is exceeded for this park and logged.
+        auto trim_conv = [&](long protect, size_t room) {
+            if (!max_snap) return;
+            for (;;) {
+                size_t in_conv = 0;
+                for (const Parked& q : park)
+                    if (q.conv == hconv) ++in_conv;
+                if (in_conv + room <= (size_t) max_snap) break;
+                long victim = -1;
+                int vrank = -1;
+                for (size_t i = 0; i < park.size(); ++i) {
+                    const Parked& q = park[i];
+                    if (q.conv != hconv || (long) i == protect || q.pin || q.used == guard) continue;
+                    const int rank = (q.prompt == at_ckpt) ? 1 : 0;
+                    if (victim < 0 || rank > vrank || (rank == vrank && q.used < park[(size_t) victim].used)) {
+                        victim = (long) i;
+                        vrank = rank;
+                    }
+                }
+                if (victim < 0) {
+                    std::fprintf(stderr, "q4e: parked snapshots kept over Q4E_PARK_MAX_SNAP=%d: %zu parked, %zu in the conversation after this park, no other snapshot can be dropped (pinned, guarded or being refreshed)\n",
+                                 max_snap, park.size() + room, in_conv + room);
+                    break;
+                }
+                if (protect >= 0 && victim < protect) --protect;
+                evict(victim, "over Q4E_PARK_MAX_SNAP");
+            }
+        };
+        auto enforce_max_conv = [&] {
+            if (max_conv <= 0) return;
+            for (;;) {
+                std::map<long, long> last;
+                std::map<long, bool> blocked;
+                for (const Parked& q : park) {
+                    if (!q.conv || q.conv == hconv) continue;
+                    auto it = last.find(q.conv);
+                    if (it == last.end()) last[q.conv] = q.used;
+                    else it->second = std::max(it->second, q.used);
+                    if (q.pin || q.used == guard) blocked[q.conv] = true;
+                }
+                if ((int) last.size() < max_conv) break;
+                long victim = -1;
+                for (const auto& kv : last) {
+                    if (blocked.count(kv.first)) continue;
+                    if (victim < 0 || kv.second < last[victim]) victim = kv.first;
+                }
+                if (victim < 0) {
+                    std::fprintf(stderr, "q4e: parked conversations kept over Q4E_PARK_MAX_CONV=%d: %zu parked, %d other conversation%s, all pinned or guarded\n",
+                                 max_conv, park.size(), (int) last.size(), last.size() == 1 ? "" : "s");
+                    break;
+                }
+                for (size_t i = park.size(); i-- > 0;)
+                    if (park[i].conv == victim) evict((long) i, "the oldest conversation");
+            }
+        };
         if (dup >= 0) {
             for (size_t i = park.size(); i-- > 0;) {
                 if (!may_drop((long) i)) continue;
@@ -4257,12 +4424,16 @@ struct Engine {
                 park_used -= q.bytes;
                 park.erase(park.begin() + (long) i);
                 for (long& k : keep) if ((long) i < k) --k;
+                if (primary == (long) i) primary = -1;
+                else if ((long) i < primary) --primary;
                 if ((long) i < dup) --dup;
             }
             for (auto it = keep.rbegin(); it != keep.rend(); ++it) park[(size_t) *it].used = ++park_clock;
             park[(size_t) dup].prompt = at_ckpt;
             park[(size_t) dup].used = ++park_clock;
             log_dropped();
+            enforce_max_conv();
+            trim_conv(dup, 0);
             return;
         }
         sync();
@@ -4285,11 +4456,13 @@ struct Engine {
             for (auto& kc : k) park_pool[kc.c] = tmp[kc.c];
         }
         // Build the new entry's metadata and per-card copy maps before erasing victims: allocations/geo happen before
-        // the drops, so a throw here leaves the parked pool as it was (remaining exception window: fit/compact/copy below)
+        // the drops, so a throw here leaves the parked pool as it was. The exception window below (drops, cap/trim/byte
+        // evictions, compact and the CUDA copies) can leave earlier evictions/identity commit done while the new snapshot
+        // is not stored; the catch logs the dropped count and rethrows.
         const bool tail_ok = tail_on && npos > 0 &&
                              (at_ckpt ? (ck_pos == npos && ck_tail_pos == npos) : (s < (int) tail_pos.size() && tail_pos[(size_t) s] == npos));
         Parked p;
-        p.toks = h, p.geo = geo_upto(s, npos), p.bytes = bytes, p.prompt = at_ckpt, p.tpos = tail_ok ? npos : 0;
+        p.toks = h, p.geo = geo_upto(s, npos), p.bytes = bytes, p.prompt = at_ckpt, p.tpos = tail_ok ? npos : 0, p.conv = hconv;
         std::map<const void*, size_t> cko[2], rko[2];
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
@@ -4307,7 +4480,8 @@ struct Engine {
                 park_used -= q.bytes;
                 park.erase(park.begin() + (long) i);
                 for (long& k : keep) if ((long) i < k) --k;
-                if ((long) i < primary) --primary;
+                if (primary == (long) i) primary = -1;
+                else if ((long) i < primary) --primary;
             }
         for (auto it = keep.rbegin(); it != keep.rend(); ++it) park[(size_t) *it].used = ++park_clock;   // (primary newest)
         auto pick_soft = [&]() {   // the oldest kept extra (soft retention); -1: none
@@ -4328,17 +4502,17 @@ struct Engine {
                     o = (long) i;
             return o;
         };
-        auto evict = [&](long o, const char* why) {
-            std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(), why);
-            park_used -= park[(size_t) o].bytes;
-            park.erase(park.begin() + o);
-            keep.erase(std::remove(keep.begin(), keep.end(), o), keep.end());
-            for (long& k : keep) if (o < k) --k;
-            if (primary > o) --primary;
-        };
+        // Q4E_PARK_MAX_CONV: a park makes room by dropping the least recently used whole conversation (every snapshot
+        // of it, its prompt checkpoints included), before the byte-budget eviction below. Runs for every park and
+        // duplicate refresh, so an overflow left by protected conversations is re-enforced on the next park too. A
+        // conversation with a pinned or guarded snapshot is never dropped by the cap; if every other conversation is
+        // protected the cap is exceeded for this park rather than evicting one of them (logged so it can be caught).
         size_t off = SIZE_MAX;
         double cms = -1;
+        bool pushed = false;
         try {
+            enforce_max_conv();
+            trim_conv(-1, 1);   // after the refresh above: a new prompt trims old prompts first, keeping full snapshots
             while ((off = park_fit(bytes)) == SIZE_MAX) {
                 if (park_used + bytes <= park_cap()) {
                     if (cms >= 0) break;   // (compacted already: cannot be)
@@ -4382,8 +4556,21 @@ struct Engine {
             }
             sync();
             park.push_back(std::move(p));
+            pushed = true;
             park_used += bytes;   // after push_back: a throw cannot leave park_used overcounting
+            // commit the root only after the snapshot is really in (the id was reserved when selected); a throwing root
+            // copy rolls the push back below so park and park_used stay consistent.
+            if (hconv_new)
+                park_convs.emplace(hconv, h);
+            else if (root_shorter)
+                park_convs[hconv] = h;   // a shorter retry checkpoint: it now matches both the old and new branches
+            else if (park_convs.find(hconv) == park_convs.end())
+                park_convs.emplace(hconv, h);   // defensive: every live conversation has a root
         } catch (...) {
+            if (pushed) {
+                park.pop_back();
+                park_used -= bytes;
+            }
             log_dropped();
             throw;
         }
@@ -6039,6 +6226,8 @@ static std::string default_draft_vocab() {
 int serve_main(int argc, char** argv) {
     const ServeArgs a = parse_serve_args(argc, argv);
     Engine::set_cache_mib(a.cache_mib);   // --conversation-cache-mib sets the park pool's budget (Q4E_PARK_MIB still wins)
+    Engine::park_max_conv();              // validate Q4E_PARK_MAX_CONV at startup, not at the first park
+    Engine::park_max_snap();              // validate Q4E_PARK_MAX_SNAP at startup, not at the first park
     const auto t0 = std::chrono::steady_clock::now();
     MAXPOS = std::getenv("Q4E_CTX") ? ctx_round(parse_ctx_long(std::getenv("Q4E_CTX"), "Q4E_CTX")) : ctx_round((long long) a.max_ctx);   // the K/V for --max-context
     const std::vector<int> slot_ctxs = slot_ctx_env(16384);

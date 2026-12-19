@@ -125,7 +125,7 @@ can keep. Through Strata's server, 125 W, a 14,768-token prompt, 1,500 tokens (c
 
 Two Hermes agents at once with conversations past 32k (a main agent at 60-100k, a delegated one at 130-150k) both run in
 slot 0, turn about: each turn parks the other agent's conversation in host memory and brings its own back. The pool of
-parked conversations (`Q4E_PARK_MIB` a card, ~15 KB a token) was first fit, oldest out. A growing conversation parks a
+parked conversations (`Q4E_PARK_MIB` a card, ~9.6 KB a token with `Q4E_KV_INT8=1`, ~15 KB without int8 K/V) was first fit, oldest out. A growing conversation parks a
 little more each turn than the gap its last turn left, so the pool threw out the other agent's conversation though both
 fitted in it together. In ten minutes of production, 7 of the main agent's 9 prompts were read again whole (60-80k
 tokens, 35-49 s each), and the delegated agent's 145k once (128k read again, 78 s).
@@ -135,7 +135,7 @@ not, soft kept ancestors go first, then the oldest. A newer snapshot of the same
 since 17 Dec 2026) drops its superseded ancestors at once: it keeps one primary prompt checkpoint (the longest, newest on
 a tie) protected and retains extra prompt checkpoints first, old full bases after, as best-effort soft extras up to
 `Q4E_PARK_EXTRA_MIB` a card (384 MiB). Under pressure those soft extras go first (`a kept ancestor`), then the oldest
-(`the oldest`). A prompt parked as read (up to `Q4E_PARK_PROMPT_MAX`) is what a retry goes on from when a reply is cut
+(`the oldest`). A prompt parked as read (checkpoint up to `Q4E_PARK_PROMPT_MAX`, prompts up to one token longer) is what a retry goes on from when a reply is cut
 or rewritten. A snapshot larger than the pool is refused; when even evicting every evictable snapshot cannot fit the new
 one, the park leaves the pool untouched.
 
@@ -152,10 +152,19 @@ every run alike). Through Strata's server, 125 W a card, the four-chat config, t
 | a compaction | | 0.1-0.3 s (1.5 GB a card), 0.8-1.3 s (a full 6 GB) |
 | replies (greedy, reasoning too) | | the same, character for character, in every call that kept as much |
 
-Our server runs `Q4E_PARK_MIB=12288` (24 GB of page-locked memory for two cards); the default stays 4000 for 64 GB
+Our server's profile sets `Q4E_PARK_MIB=16384` (16 GiB a card, 32 GiB of page-locked memory for two cards, allocated at server
+startup before READY) with `Q4E_PARK_MAX_CONV=5` and `Q4E_PARK_MAX_SNAP=2`; the defaults are 4000, 0 and 0 for 64 GB
 machines. (18 Dec 2026: with two agents' long conversations, 6 GiB a card filled in minutes — 33 evictions and 20+
 compactions; 10 GiB a card initially held the same two-agent set at 5.8 GB peak, but later heavy traffic reached its
-ceiling with 42 evictions, 57 compactions and 80 s cold rereads, so it was raised to 12 GiB a card.)
+ceiling with 42 evictions, 57 compactions and 80 s cold rereads, so it was raised to 12 GiB a card, and on 18 Dec to
+16 GiB a card with the 5-conversation cap: five conversations with two full 150,528-token snapshots plus a full
+384 MiB soft extra each was estimated at ~15.4 GiB a card. Live traffic then showed a conversation can hold more
+than two snapshots: sibling branches from retries/rewrites and prompt checkpoints accumulated to 18-19 snapshots for
+5 conversations and filled 16 GiB, so `Q4E_PARK_MAX_SNAP=2` caps each conversation at two snapshots by count. The cap
+is not a byte bound: ten snapshots of 150,528 positions are ~13.5-13.8 GiB a card with `Q4E_KV_INT8=1` (~1.35-1.38 GiB
+each including state; ~2.2-2.5 GiB of the 16 GiB pool left), about 21 GiB without int8 K/V, and pinned/guarded
+overflows can exceed the count. Soft extras count toward the quota, so at max-snap 2 none fits beside a checkpoint
+and a full snapshot.)
 
 ## The MTP update of 7 Dec
 
@@ -492,10 +501,12 @@ A trunk can be given as a GGUF (`--native`) plus Strata's native packs:
 | `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
-| `Q4E_PARK_MIB` | 4000 (12288) | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces; else soft kept ancestors go first (`a kept ancestor`), then the oldest. The primary prompt checkpoint of the conversation being parked is protected; a snapshot that cannot fit beside the snapshots that cannot be evicted leaves the pool untouched |
-| `Q4E_PARK_EXTRA_MIB` | 384 | soft budget a card for extra prompt checkpoints and old full bases of a conversation (0: no soft retention); under pressure these go before unrelated snapshots |
+| `Q4E_PARK_MIB` | 4000 (16384) | page-locked host memory a card for parked conversations (0: none; ~9.6 KB a token a card with `Q4E_KV_INT8=1`, ~15 KB without int8 K/V; the budget is per card, so 16384 reserves 32 GiB of page-locked host memory across two cards, allocated at server startup before READY). Full: compacted when the room is there in pieces; else soft kept ancestors go first (`a kept ancestor`), then the oldest. The primary prompt checkpoint of the conversation being parked is protected from byte-pressure eviction (`Q4E_PARK_MAX_SNAP` trim can still drop it as an ordinary snapshot when its quota fills); a snapshot that cannot fit beside the snapshots that cannot be evicted leaves the pool untouched |
+| `Q4E_PARK_EXTRA_MIB` | 384 | soft budget a card for extra prompt checkpoints and old full bases of a conversation (0: no soft retention); under pressure these go before unrelated snapshots. Extras count toward `Q4E_PARK_MAX_SNAP`, so with max-snap 2 none fits beside a checkpoint and full snapshot |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
-| `Q4E_PARK_PROMPT_MAX` | 32768 (150528) | prompts of up to this many positions are parked as read |
+| `Q4E_PARK_PROMPT_MAX` | 32768 (150528) | checkpoints of up to this many positions (prompts of up to one token longer) are parked as read |
+| `Q4E_PARK_MAX_CONV` | 0 (5) | most conversations (exact-prefix chains, not snapshots) kept parked; 0 keeps as many as fit (range 0..1048576, validated at startup). Each conversation remembers its shortest parked prefix (`park_convs`), so a branch still joins after its linking snapshot was trimmed; a shorter retry checkpoint joins a conversation whose root it prefixes (if it prefixes several roots it is ambiguous and starts a new conversation rather than merging them). On a park or duplicate refresh that would exceed the cap, the least recently used whole conversation (all its snapshots, prompt checkpoints too) is thrown out (`the oldest conversation`) before byte-pressure eviction. A conversation with a pinned or guarded snapshot is never dropped by the cap; for such a conversation, byte-pressure eviction protects only the pinned/guarded snapshots themselves (an unpinned sibling snapshot may still be evicted; this does not override the protected primary prompt checkpoint described under `Q4E_PARK_MIB`). If every other conversation is protected, the cap is exceeded and a `parked conversations kept over Q4E_PARK_MAX_CONV` line is logged on each park that would exceed it. A rewritten/compacted prompt that extends an existing root joins that conversation (longest root match); one that no longer extends any root starts a new conversation, and its old snapshots remain an orphan conversation until LRU throws it out |
+| `Q4E_PARK_MAX_SNAP` | 0 (2) | most snapshots kept for one conversation, prompt checkpoints and sibling branches included; 0 keeps all (range 0..1048576, validated at startup). On a park or duplicate refresh that would exceed it, a snapshot of that conversation is thrown out (`over Q4E_PARK_MAX_SNAP`) before byte-pressure eviction, never the snapshot being refreshed: a new prompt checkpoint evicts old prompt checkpoints first (keeping full snapshots it can resume from), a new full snapshot evicts old full snapshots first, and within a kind the least recently used unpinned, unguarded snapshot goes first. Pinned/guarded snapshots are protected; if they fill the quota the cap is exceeded and a `parked snapshots kept over Q4E_PARK_MAX_SNAP` line is logged on each park that still exceeds it (reporting the post-park parked and conversation counts). Soft extras count toward the quota. With the profile's 2, an idle conversation keeps its newest prompt checkpoint and full snapshot; on a branch its new checkpoint evicts an old prompt checkpoint before the full snapshot, and a branch's full snapshot later replaces the old branch's full snapshot when cap 2 cannot hold both |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
 | `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
 | `Q4E_PACK_DIR` (`--pack DIR`) | none | Strata's unpacked trunk pack (`index.txt`, `dense.bin`): overrides dense F32/BF16/F16 tensors and widens BF16 routers to F32; GGUF-form tensors stay from `--native` |
@@ -637,22 +648,63 @@ ARCH=sm_61                      # sm_60 for P100; sm_61 for Titan Xp / GTX 1080 
 `-U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L` flags are needed on glibc 2.41 and harmless elsewhere. The
 header comments in each test file have the complete build line.
 
+`engine-q4e/tools/park_max_conv_test.py` checks `Q4E_PARK_MAX_CONV` against the real engine (two cards and a model, no
+Strata server): it starts `q4e --serve` with a park pool sized from the cap and prompt lengths, sends `Q4E_PARK_MAX_CONV + 2` distinct prompts through the
+`GEN` protocol and checks the engine log and DONE/RESUME fields: the exact `the oldest conversation` eviction sequence
+is [full, checkpoint] of conversation #1 followed by [full, checkpoint] of conversation #2, with no byte-pressure
+`(the oldest)`/`(a kept ancestor)`, `over Q4E_PARK_MAX_SNAP`, `not parked:` or protected-overflow lines, no prompt
+reusing tokens, and `N parked` ≤ 2 × cap. Prompts are introduced in increasing length and never reused, so the
+conversation trace checks whole-conversation eviction order but does not distinguish LRU from FIFO or smallest-first.
+`engine-q4e/tools/park_max_snap_test.py` does the same for `Q4E_PARK_MAX_SNAP` (1 or 2, default 2; `--max-conv` ≥ 2):
+two conversations alternate so each one's whole snapshot parks while the other runs, then the third prompt branches
+from conversation A's prompt checkpoint (four tokens after the checkpoint prefix: a changed next token plus three
+extras that avoid duplicating A0's prompt checkpoint) so A temporarily has three snapshots before the cap trims it;
+with `--max-snap 1` continuations exercise the one-snapshot cap instead. The log must show the exact
+`over Q4E_PARK_MAX_SNAP` eviction token sequence, no `(the oldest)`, `(a kept ancestor)`, `(the oldest conversation)`,
+`not parked:` or protected-overflow lines, the DONE and exactly one RESUME field's reused counts must equal the
+surviving prefixes, and `N parked` must stay ≤ 2 × max_snap with the final count equal to it. Each trim has one
+candidate of each kind, so this checks kind preference and cap ordering but not within-kind LRU or global-cap
+variants that happen to produce the same insertion order.
+`--profile FILE` uses an existing profile's env and args (rewriting `--batch`/`--max-context`); without it pass the
+engine's own args after `--`. Both scripts pin `Q4E_KV_CACHE`, `Q4E_SLOT_CTX`, `Q4E_PARK_EXTRA_MIB=384`,
+`Q4E_PARK_MIN`, `Q4E_PARK_PROMPT_MAX` and `Q4E_PARK_MAX_CONV`/`SNAP`, and size `Q4E_PARK_MIB` from the prompt lengths
+and profile's `Q4E_KV_INT8` (int8 or f16), with `--max-context` bounding the longest request including the GEN
+protocol's `max_new + 8`; `park_max_conv_test.py` sets `Q4E_PARK_MAX_SNAP=0` so the snapshot cap cannot mask its
+conversation-cap check. The scripts do not cover duplicate-refresh trimming, pinned/guarded cap overflow,
+`Q4E_PARK_MAX_CONV=0`, within-kind snapshot LRU or global-cap variants, conversation LRU versus FIFO/size order, or
+the profile's 5/2 combination on the current engine (historical live logs predate these fixes).
+
 ## Parked conversations
 
 A conversation the engine is not reading now goes to host memory instead of being read again. Before a prompt read writes
 over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
-(`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
-a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
-shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768; 150528 in
-the profile, the full context) are parked as read, at their checkpoint, so the same prompt sent again reads only its
-last token. When no gap
-fits, the pool is compacted if the room is there in all; when it is not, soft kept ancestors go first, then the oldest,
-whatever its size. A newer snapshot of a conversation drops its exact-prefix superseded ancestors at once: one primary
-prompt checkpoint is protected, while extra prompt checkpoints and old full bases are kept as best-effort soft extras up
-to `Q4E_PARK_EXTRA_MIB` a card (384 MiB) and evicted first under pressure. A snapshot larger than the pool is refused;
-when even evicting everything evictable cannot fit the new snapshot, the pool is left untouched (since 17-18 Dec 2026;
-before, the pool was first fit, oldest out). What a conversation costs parked is about 1.8 GB a card per 120k positions,
-so the default holds roughly two interleaved conversations' worth.
+(`Q4E_PARK_MIB`, default 4000 a card, allocated by the server at startup before READY; page-locking the pools takes a
+moment) — and a prompt that starts with all of a parked conversation's tokens brings it back instead
+of reading it. Conversations shorter than `Q4E_PARK_MIN` (256) are not parked; checkpoints of up to
+`Q4E_PARK_PROMPT_MAX` positions (32768; 150528 in the profile, the full context) — prompts of up to one token
+longer — are parked as read, at their checkpoint, so the same prompt sent again reads only its last token. Conversation ids follow exact-prefix chains: each
+parked conversation remembers its shortest parked prefix (`park_convs`), so a branch still joins its conversation after
+the linking snapshot was trimmed, and a shorter retry checkpoint joins a conversation whose root it prefixes (if it
+prefixes several roots it starts a new conversation rather than merging them). With `Q4E_PARK_MAX_CONV` above 0, a
+park or duplicate refresh first throws out the least recently used whole conversation (all its snapshots, prompt
+checkpoints too) when the count would exceed it, before byte-pressure eviction. With `Q4E_PARK_MAX_SNAP` above 0, the
+park then keeps at most that many snapshots of the conversation being parked: a new prompt checkpoint evicts old
+prompt checkpoints first (keeping full snapshots it can resume from), a new full snapshot evicts old full snapshots
+first, and within a kind the least recently used unpinned, unguarded snapshot of that conversation (a duplicate
+refresh never drops the snapshot it refreshes) is thrown out (`over Q4E_PARK_MAX_SNAP`) until the new snapshot fits.
+When no gap fits, the pool is compacted if the room is there in all; when it is not, soft kept ancestors go first,
+then the oldest, whatever its size. A newer snapshot of a conversation drops its exact-prefix superseded ancestors at
+once: one primary prompt checkpoint is retained (protected from byte-pressure eviction; the `Q4E_PARK_MAX_SNAP` quota
+can still drop it), while extra prompt checkpoints and old full bases are kept as best-effort soft extras up to
+`Q4E_PARK_EXTRA_MIB` a card (384 MiB) and evicted first under pressure; extras count toward `Q4E_PARK_MAX_SNAP`, so
+at max-snap 2 none fits beside a checkpoint and full snapshot. A snapshot larger than the pool is refused; when even
+evicting everything evictable cannot fit the new snapshot, the pool is left untouched (since 17-18 Dec 2026; before,
+the pool was first fit, oldest out). What a conversation costs parked is about 1.15 GB a card per 120k positions with
+`Q4E_KV_INT8=1` (about 1.8 GB without int8 K/V); without `Q4E_PARK_MAX_SNAP` a conversation can hold many snapshots
+when retries and rewrites branch (live traffic reached 3-4 snapshots, 18-19 for 5 conversations), while the profile's
+2 caps it by count at two snapshots (normally a prompt checkpoint and a full snapshot; a branch's full snapshot
+replaces an old branch's when both cannot fit). Ten 150,528-position snapshots are ~13.5-13.8 GiB a card with int8
+K/V and ~21 GiB without it, and pinned/guarded overflows can add snapshots beyond the count.
 
 Two things we measured that the knobs do not say:
 
